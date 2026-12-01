@@ -23,7 +23,7 @@ fn start(root: &Path, ca: &Path) -> Daemon {
             .env("IOTA_DATA_ROOT", root)
             .env("IOTA_DEPLOYMENT_MODE", "user")
             .env("SSL_CERT_FILE", ca)
-            .env_remove("IOTA_SOCKET")
+            .env("IOTA_UI_PORT", "0")
             .env_remove("IOTA_CONFIG_FILE")
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(root.join("stderr.log")).unwrap())

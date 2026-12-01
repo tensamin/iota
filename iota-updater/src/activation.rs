@@ -1,4 +1,8 @@
 use super::*;
+use hmac::{Hmac, KeyInit, Mac};
+use iota_ipc::readiness;
+use sha2::Sha256;
+use tokio::io::AsyncReadExt;
 
 impl DaemonSupervisor for SystemdSupervisor {
     fn is_active(&self) -> Result<bool> {
@@ -74,8 +78,8 @@ pub(super) async fn recover_interrupted_activation(
             .restart()
             .context("restart previous daemon after interrupted activation")?;
         wait_for_ready_daemon(
-            &iota_paths::socket_path(iota_paths::Scope::System),
             &activation_target_path(&paths.install_root, &pending.previous_target),
+            &paths.web_token_file(),
             supervisor,
             policy,
         )
@@ -136,13 +140,8 @@ pub(super) fn begin_activation_state(
         .join(&manifest.product_version);
     let existing_target = new_target.exists();
     if existing_target {
-        let mut installed = read_installed_manifest(&new_target)?;
         // Refreshing signed expiry does not change the installed release contents.
-        installed.published_at = manifest.published_at.clone();
-        installed.expires_at = manifest.expires_at.clone();
-        if manifest::canonical_bytes(&installed)? != manifest::canonical_bytes(manifest)? {
-            bail!("existing release version has different signed metadata");
-        }
+        manifest::verify_same_release(read_installed_manifest(&new_target)?, manifest)?;
         for artifact in
             select_host_artifacts(manifest, std::env::consts::OS, std::env::consts::ARCH)?
         {
@@ -208,8 +207,8 @@ pub(super) async fn restore_previous_release(
             .restart()
             .context("restart previous daemon after failed activation")?;
         wait_for_ready_daemon(
-            &iota_paths::socket_path(iota_paths::Scope::System),
             &activation_target_path(&paths.install_root, &activation.previous_target),
+            &paths.web_token_file(),
             supervisor,
             policy,
         )
@@ -227,44 +226,81 @@ pub(super) fn activation_target_path(install_root: &Path, target: &Path) -> Path
     }
 }
 
-pub(super) async fn probe_daemon(socket: &Path) -> Result<iota_ipc::HelloAck> {
-    let mut stream = UnixStream::connect(socket)
-        .await
-        .with_context(|| format!("connect to {}", socket.display()))?;
-    write_msg(
-        &mut stream,
-        &ClientMessage::Hello {
-            supported_versions: (MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).collect(),
-        },
-    )
-    .await
-    .context("send updater IPC hello")?;
-    match read_msg::<_, DaemonMessage>(&mut stream).await? {
-        DaemonMessage::HelloAck(ack) => Ok(ack),
-        other => bail!("expected daemon HelloAck, received {other:?}"),
-    }
+pub fn verify_systemd_daemon_ready(
+    paths: &iota_paths::IotaPaths,
+    expected_release: &Path,
+    port: u16,
+) -> Result<()> {
+    let address = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+    let policy = ActivationPolicy::for_address(address)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("create daemon readiness runtime")?
+        .block_on(wait_for_ready_daemon(
+            expected_release,
+            &paths.web_token_file(),
+            &SystemdSupervisor,
+            &policy,
+        ))
 }
 
 pub(super) async fn wait_for_ready_daemon(
-    socket: &Path,
     expected_release: &Path,
+    token_file: &Path,
     supervisor: &impl DaemonSupervisor,
     policy: &ActivationPolicy,
 ) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + policy.timeout;
-    loop {
-        if let Ok(ack) = probe_daemon(socket).await
-            && ack.startup_phase == StartupPhase::Ready
-            && ack.health != HealthStatus::Failed
-        {
-            verify_running_executable(supervisor, expected_release)?;
-            return Ok(());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        // The loopback HTTP probe has no dependency on the system trust store.
+        .tls_certs_only([])
+        .build()
+        .context("create daemon readiness client")?;
+    let url = format!("http://{}{}", policy.ui_address, readiness::PATH);
+    tokio::time::timeout(policy.timeout, async {
+        loop {
+            if probe_daemon(&client, &url, token_file)
+                .await
+                .is_ok_and(|ready| ready)
+            {
+                break;
+            }
+            tokio::time::sleep(policy.retry_interval).await;
         }
-        if tokio::time::Instant::now() >= deadline {
-            bail!("updated daemon did not reach the required ready state");
-        }
-        tokio::time::sleep(policy.retry_interval).await;
+    })
+    .await
+    .context("updated daemon did not reach the required ready state")?;
+    verify_running_executable(supervisor, expected_release)
+}
+
+async fn probe_daemon(client: &reqwest::Client, url: &str, token_file: &Path) -> Result<bool> {
+    let mut token_line = [0; 33];
+    tokio::fs::File::open(token_file)
+        .await?
+        .read_exact(&mut token_line)
+        .await?;
+    let [token @ .., newline] = token_line;
+    if newline != b'\n' || !token.iter().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(false);
     }
+    let challenge = uuid::Uuid::new_v4().simple().to_string();
+    let response = client
+        .get(url)
+        .header(readiness::CHALLENGE_HEADER, &challenge)
+        .send()
+        .await?;
+    if response.status() != reqwest::StatusCode::NO_CONTENT {
+        return Ok(false);
+    }
+    let Some(proof) = response.headers().get(readiness::PROOF_HEADER) else {
+        return Ok(false);
+    };
+
+    let mut mac = Hmac::<Sha256>::new_from_slice(&token).expect("HMAC supports any key length");
+    mac.update(challenge.as_bytes());
+    Ok(mac.verify_slice(&hex::decode(proof.as_bytes())?).is_ok())
 }
 
 pub(super) fn verify_running_executable(

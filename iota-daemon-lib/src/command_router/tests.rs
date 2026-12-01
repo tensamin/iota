@@ -69,7 +69,7 @@ fn every_request_has_an_explicit_role_policy() {
 }
 
 #[test]
-fn log_responses_drop_entries_that_cannot_fit_one_ipc_frame() {
+fn log_responses_drop_entries_that_exceed_the_size_limit() {
     let entries = vec![LogEntry {
         timestamp_ms: 0,
         sender: "test".into(),

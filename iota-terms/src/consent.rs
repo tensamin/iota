@@ -1,7 +1,6 @@
 //! Durable, deployment-scoped consent records.
 //!
-//! This deliberately contains no UI code.  Both the terminal client and the
-//! daemon use the same record so a UI-local decision can never start services.
+//! The daemon reads this record before starting services.
 
 use crate::{Doc, TermsType as Type};
 use std::fs;

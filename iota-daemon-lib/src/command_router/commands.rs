@@ -116,6 +116,13 @@ impl CommandRouter {
                 .map(|user| {
                     let user_id = user.user_id;
                     let profile = user_manager::get_user(user.user_id)?;
+                    let password_login_enrolled =
+                        if user.state == user_manager::LocalUserState::Managed && profile.is_some()
+                        {
+                            Some(iota_storage::users::password_credentials::exists(user_id)?)
+                        } else {
+                            None
+                        };
                     Ok(UserSummary {
                         credential_status: credential_status(&user, profile.as_ref()),
                         user_id,
@@ -129,6 +136,7 @@ impl CommandRouter {
                             }
                         },
                         data_present: user.data_present,
+                        password_login_enrolled,
                         pending_operation: pending.get(&user_id).cloned(),
                     })
                 })
@@ -688,6 +696,9 @@ impl CommandRouter {
                     Ok(()) => ResponseResult::Ok(ResponsePayload::Acknowledged {
                         message: format!("Released user {user_id}; hosted data was retained"),
                     }),
+                    Err(AccountError::InvalidRequest(_)) => {
+                        ResponseResult::Error(IpcErrorCode::InvalidRequest)
+                    }
                     Err(AccountError::NotFound) => ResponseResult::Error(IpcErrorCode::NotFound),
                     Err(AccountError::Unauthorized(_)) => {
                         ResponseResult::Error(IpcErrorCode::Unauthorized)
@@ -758,7 +769,7 @@ impl CommandRouter {
                 if matches!(intent, ExitIntent::Restart)
                     && !matches!(
                         crate::deployment::from_environment().supervisor,
-                        iota_ipc::SupervisorKind::Systemd | iota_ipc::SupervisorKind::IotaUi
+                        iota_ipc::SupervisorKind::Systemd
                     )
                 {
                     return ResponseResult::Error(IpcErrorCode::Conflict);

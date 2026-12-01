@@ -12,7 +12,6 @@ use std::{
 };
 
 use mtp::codec::{CommunicationType, CommunicationValue, DataTypeId, DataValue, TypeMap};
-use ratatui::style::Color;
 
 use iota_state::{UNIQUE, UiLogEntry};
 use tokio::sync::broadcast;
@@ -66,17 +65,6 @@ impl PrintType {
             Self::Omega => "omega",
             Self::General => "general",
             Self::Command => "command",
-        }
-    }
-    pub fn prefix_color(self) -> Color {
-        match self {
-            PrintType::Call => Color::Magenta,
-            PrintType::Client => Color::Green,
-            PrintType::Iota => Color::Yellow,
-            PrintType::Omikron => Color::Blue,
-            PrintType::Omega => Color::Cyan,
-            PrintType::General => Color::LightCyan,
-            PrintType::Command => Color::LightGreen,
         }
     }
 }

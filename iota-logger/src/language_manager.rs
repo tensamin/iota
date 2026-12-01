@@ -67,8 +67,7 @@ impl LanguagePack {
             "general.json",
         ];
 
-        // The daemon can initialize the logger before iota-core has created
-        // the generated language files. Create the built-in pack on demand.
+        // Generate the built-in pack on first use.
         if language == "en_INT"
             && files
                 .iter()

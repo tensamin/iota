@@ -58,6 +58,7 @@
           source,
           cargoDeps,
           typeMaps,
+          webDist,
         }:
         rustPlatform.buildRustPackage {
           pname = "iota";
@@ -87,6 +88,7 @@
           ];
           dontUseCmakeConfigure = true;
           MTP_TYPE_MAPS = "${typeMaps}/type-maps.yaml";
+          IOTA_WEB_DIST = webDist;
           doCheck = false;
           postInstall = ''
             mkdir -p "$out/share/iota"
@@ -120,6 +122,7 @@
             src
             cargoDeps
             cargoBuildFlags
+            IOTA_WEB_DIST
             postInstall
             meta
             ;
@@ -251,24 +254,48 @@
             rm -rf "$out/mtp-type-maps"
             cp -r ${type-maps} "$out/mtp-type-maps"
           '';
+          webDist = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
+            pname = "iota-web-ui";
+            version = "0.1.0";
+            src = ./web-ui;
+            nativeBuildInputs = [
+              pkgs.nodejs
+              pkgs.pnpm_11
+              pkgs.pnpmConfigHook
+            ];
+            pnpmDeps = pkgs.fetchPnpmDeps {
+              inherit (finalAttrs) pname version src;
+              pnpm = pkgs.pnpm_11;
+              fetcherVersion = 4;
+              hash = "sha256-JX3Te2OhLL0gaXNBXSuTFP5lEVLxfYpko48lIyNrqjU=";
+            };
+            buildPhase = ''
+              runHook preBuild
+              pnpm run build
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mv dist "$out"
+              runHook postInstall
+            '';
+          });
         in
         {
           default = self.lib.mkPackage {
-            inherit pkgs rustPlatform source;
+            inherit
+              pkgs
+              rustPlatform
+              source
+              webDist
+              ;
             typeMaps = type-maps;
             cargoDeps = rustPlatform.fetchCargoVendor {
               pname = "iota";
               version = "0.1.0";
               src = source;
-              hash = "sha256-8ns3X3/K5BG6/O2FRVVc6x0DNMmSvN2ENOn6iowZp74=";
+              hash = "sha256-Y1MvxJ8AAerWzit4PtqQBRNVi1NNkfMeKs3UdB4U/rA=";
             };
-          };
-          cli = self.packages.${system}.default.overrideAttrs {
-            pname = "iota-cli";
-            cargoBuildFlags = [
-              "-p"
-              "iota"
-            ];
           };
           daemon = self.packages.${system}.default.overrideAttrs {
             pname = "iota-daemon";
@@ -311,6 +338,8 @@
               pkgs.cmake
               pkgs.perl
               pkgs.pkg-config
+              pkgs.nodejs
+              pkgs.pnpm_11
             ];
             buildInputs = [
               pkgs.openssl

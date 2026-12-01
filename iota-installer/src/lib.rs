@@ -1,5 +1,9 @@
+mod activation;
+
 use anyhow::{Context, Result, bail};
-use std::{fs, io, path::Path, process::Command};
+use std::{ffi::OsStr, fs, io, path::Path, process::Command};
+
+use iota_updater::transaction::UpdateTransaction;
 use tempfile::tempdir;
 use zip::ZipArchive;
 
@@ -15,14 +19,6 @@ pub fn validate_linux_bundle(bundle: &Path) -> Result<()> {
 }
 
 pub fn install_linux_bundle(bundle: &Path) -> Result<()> {
-    install_linux_bundle_with_operator(bundle, None)
-}
-
-pub fn bootstrap_linux_bundle(bundle: &Path, operator: Option<&str>) -> Result<()> {
-    install_linux_bundle_with_operator(bundle, operator)
-}
-
-pub fn install_linux_bundle_with_operator(bundle: &Path, operator: Option<&str>) -> Result<()> {
     if std::env::consts::OS != "linux" {
         bail!("Linux systemd bundles are not supported on this platform");
     }
@@ -32,112 +28,34 @@ pub fn install_linux_bundle_with_operator(bundle: &Path, operator: Option<&str>)
     validate_update_environment(staging.path())?;
 
     render_daemon_service(&staging.path().join("systemd/iota-daemon.service"))?;
+    run(
+        "systemd-tmpfiles",
+        &[
+            OsStr::new("--create"),
+            staging
+                .path()
+                .join("systemd/tmpfiles.d/iota.conf")
+                .as_os_str(),
+        ],
+    )?;
 
-    let version_dir = format!(
-        "{}/versions/{product_version}",
-        iota_paths::install_root().display()
-    );
-    install(
-        &staging.path().join("bin/iota"),
-        &format!("{version_dir}/bin/iota"),
-        "0755",
-    )?;
-    install(
-        &staging.path().join("bin/iota-daemon"),
-        &format!("{version_dir}/bin/iota-daemon"),
-        "0755",
-    )?;
-    if !Path::new(&format!("{version_dir}/bin/iota-daemon")).is_file() {
-        bail!("installed daemon executable is missing: {version_dir}/bin/iota-daemon");
+    let paths = iota_paths::IotaPaths::resolve(iota_paths::Scope::System)?;
+    let _lock = UpdateTransaction::from_paths(&paths)?.acquire()?;
+    match fs::read(paths.update_status_file()) {
+        Ok(bytes) => {
+            let status: serde_json::Value =
+                serde_json::from_slice(&bytes).context("parse update status")?;
+            if !status["pending_activation"].is_null() {
+                bail!(
+                    "recover the interrupted update with the installed updater before installing the bundle"
+                );
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("read update status"),
     }
-    install(
-        &staging.path().join("bin/iota-updater"),
-        &format!("{version_dir}/bin/iota-updater"),
-        "0755",
-    )?;
-    install(
-        &staging.path().join("manifest.json"),
-        &format!("{version_dir}/manifest.json"),
-        "0644",
-    )?;
-    for unit in [
-        "iota-daemon.service",
-        "iota-daemon.socket",
-        "iota-update.service",
-        "iota-update.timer",
-    ] {
-        install(
-            &staging.path().join("systemd").join(unit),
-            &format!("/usr/local/lib/systemd/system/{unit}"),
-            "0644",
-        )?;
-    }
-    install(
-        &staging.path().join("systemd/sysusers.d/iota.conf"),
-        "/etc/sysusers.d/iota.conf",
-        "0644",
-    )?;
-    install(
-        &staging.path().join("systemd/update.env"),
-        "/etc/iota/update.env",
-        "0644",
-    )?;
-    run(
-        "ln",
-        &[
-            "-sfn",
-            &version_dir,
-            &iota_paths::current_version_link().to_string_lossy(),
-        ],
-    )?;
-    run(
-        "ln",
-        &[
-            "-sfn",
-            &format!("{}/current/bin/iota", iota_paths::install_root().display()),
-            "/usr/local/bin/iota",
-        ],
-    )?;
-    run(
-        "ln",
-        &[
-            "-sfn",
-            &format!(
-                "{}/current/bin/iota-daemon",
-                iota_paths::install_root().display()
-            ),
-            iota_paths::SYSTEM_DAEMON_EXECUTABLE,
-        ],
-    )?;
-    run("systemd-sysusers", &[])?;
-    for directory in ["/var/lib/iota", "/var/cache/iota", "/var/log/iota"] {
-        run(
-            "install",
-            &["-d", "-m", "0750", "-o", "iota", "-g", "iota", directory],
-        )?;
-    }
-    if let Some(operator) = operator {
-        run("usermod", &["-aG", "iota-operators", operator])?;
-    } else {
-        eprintln!("To grant socket access, run: usermod -aG iota-operators USER");
-        eprintln!(
-            "A new login session is required before supplementary group membership is visible."
-        );
-    }
-    run("systemctl", &["daemon-reload"])?;
-    run("systemctl", &["enable", "--now", "iota-daemon.socket"])?;
-    run("systemctl", &["enable", "--now", "iota-update.timer"])?;
-    run("systemctl", &["is-active", "iota-daemon.socket"])?;
-    run("systemctl", &["is-enabled", "iota-daemon.socket"])?;
-    run("systemctl", &["is-enabled", "iota-update.timer"])?;
-    let socket = iota_paths::socket_path(iota_paths::Scope::System);
-    if !socket.exists() {
-        bail!(
-            "systemd socket is active but {} was not created",
-            socket.display()
-        );
-    }
-    Ok(())
+
+    activation::install(staging.path(), &paths, &product_version)
 }
 
 fn extract_linux_bundle(bundle: &Path, staging: &Path) -> Result<()> {
@@ -304,23 +222,29 @@ fn validate_update_environment(staging: &Path) -> Result<()> {
     Ok(())
 }
 
-fn install(source: &Path, destination: &str, mode: &str) -> Result<()> {
+fn install(source: &Path, destination: &Path, mode: &str) -> Result<()> {
     run(
         "install",
-        &["-D", "-m", mode, &source.to_string_lossy(), destination],
+        &[
+            OsStr::new("-D"),
+            OsStr::new("-m"),
+            OsStr::new(mode),
+            source.as_os_str(),
+            destination.as_os_str(),
+        ],
     )
 }
 
-fn run(program: &str, args: &[&str]) -> Result<()> {
-    let status = Command::new(program)
-        .args(args)
+fn run(program: &str, args: &[impl AsRef<OsStr>]) -> Result<()> {
+    let mut command = Command::new(program);
+    command.args(args);
+    let status = command
         .status()
-        .with_context(|| format!("run {program}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        bail!("{program} failed; run the installer as root")
+        .with_context(|| format!("run {command:?}"))?;
+    if !status.success() {
+        bail!("{command:?} failed with {status}");
     }
+    Ok(())
 }
 
 #[cfg(test)]

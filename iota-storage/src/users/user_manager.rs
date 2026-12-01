@@ -223,6 +223,10 @@ pub fn remove_user(user_id: i64) -> Result<(), crate::storage_error::StorageErro
         )?;
 
         conn.execute("DELETE FROM users WHERE user_id = ?1", params![user_id])?;
+        conn.execute(
+            "DELETE FROM user_residency WHERE user_id = ?1",
+            params![user_id],
+        )?;
         Ok(())
     })
 }

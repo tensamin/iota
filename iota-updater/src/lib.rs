@@ -1,10 +1,10 @@
 mod activation;
-pub use activation::rollback;
 use activation::{
     begin_activation_state, clear_pending_activation, recover_interrupted_activation,
     remove_unselected_candidate, restore_previous_release, validate_activation_receipt,
     wait_for_ready_daemon,
 };
+pub use activation::{rollback, verify_systemd_daemon_ready};
 mod policy;
 use policy::evaluate_candidate;
 mod update_state;
@@ -26,20 +26,16 @@ pub mod transaction;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use iota_ipc::{
-    ClientMessage, DaemonMessage, HealthStatus, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
-    StartupPhase, read_msg, write_msg,
-};
 use manifest::{Artifact, ReleaseManifest, verify_signature};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
+    net::SocketAddrV4,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
-use tokio::net::UnixStream;
 use transaction::{Activation, UpdateTransaction};
 
 const MANIFEST_ENV: &str = "IOTA_UPDATE_MANIFEST";
@@ -77,10 +73,15 @@ impl UpdateObserver for NoopUpdateObserver {
 pub struct ActivationPolicy {
     pub timeout: Duration,
     pub retry_interval: Duration,
+    ui_address: SocketAddrV4,
 }
 
 impl ActivationPolicy {
     fn from_environment() -> Result<Self> {
+        Self::for_address(iota_paths::ui_address().context("invalid IOTA_UI_PORT")?)
+    }
+
+    fn for_address(ui_address: SocketAddrV4) -> Result<Self> {
         Ok(Self {
             timeout: Duration::from_secs(environment_u64(
                 ACTIVATION_TIMEOUT_ENV,
@@ -90,6 +91,7 @@ impl ActivationPolicy {
                 ACTIVATION_RETRY_ENV,
                 DEFAULT_ACTIVATION_RETRY_MILLISECONDS,
             )?),
+            ui_address,
         })
     }
 }
@@ -302,8 +304,8 @@ async fn apply_update_with_observer(
         if daemon_was_active {
             supervisor.restart()?;
             wait_for_ready_daemon(
-                &iota_paths::socket_path(iota_paths::Scope::System),
                 &activation.new_target,
+                &paths.web_token_file(),
                 supervisor,
                 &policy.activation,
             )

@@ -225,16 +225,15 @@ impl AccountAuthority for LocalIotaAccountAuthority {
                 "credential user ID does not match deletion target".into(),
             ));
         }
-        self.inspect_credential(credential).await?;
+        let preview = self.inspect_credential(credential).await?;
         user_manager::purge_user_data(user.0)
             .map_err(|error| AccountError::Storage(error.to_string()))?;
         iota_storage::identity::SqlitePrincipalStore
             .retire_local_principal(user, now_millis())
             .map_err(|error| AccountError::Storage(error.to_string()))?;
-        user_manager::remove_user(user.0)
+        iota_util::file_util::remove_user_credential(user.0, Some(&preview.username))
             .map_err(|error| AccountError::Storage(error.to_string()))?;
-        iota_util::file_util::remove_user_credential(user.0, None)
-            .map_err(|error| AccountError::Storage(error.to_string()))
+        user_manager::remove_user(user.0).map_err(|error| AccountError::Storage(error.to_string()))
     }
 
     async fn reconcile_managed_users(&self) -> Result<(), AccountError> {

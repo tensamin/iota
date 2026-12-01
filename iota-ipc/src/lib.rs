@@ -1,21 +1,22 @@
 pub mod protocol;
-pub mod text_commands;
-pub mod transport;
+
+pub mod readiness {
+    pub const PATH: &str = "/healthz";
+    pub const CHALLENGE_HEADER: &str = "x-iota-health-challenge";
+    pub const PROOF_HEADER: &str = "x-iota-health-proof";
+}
 
 pub use protocol::{
-    ClientMessage, CommunitySummary, ComponentHealth, ComponentId, ComponentStatusResponse,
-    ConfigResponse, ConnectionStatus, CredentialStatus, DaemonMessage, DaemonStatusResponse,
-    DeploymentMode, ExitIntent, HealthStatus, HelloAck, InvitationAuthority, InvitationCreated,
-    InvitationState, InvitationSummary, IpcErrorCode, IpcRole, LifecycleEvent, LifecyclePhase,
-    LocalRequest, LocalUserState, LogEntriesResponse, LogEntry, MetricSample,
-    OmikronStatusResponse, ReconcileAction, RequestEnvelope, ResponseEnvelope, ResponsePayload,
-    ResponseResult, SecretString, StartupPhase, StateSnapshot, StatusResponse, SupervisorKind,
-    TaskSummary, TuCredentialPreview, UpdateStatusResponse, UserDetailResponse, UserDiagnostics,
+    CommunitySummary, ComponentHealth, ComponentId, ComponentStatusResponse, ConfigResponse,
+    CredentialStatus, DaemonStatusResponse, DeploymentMode, ExitIntent, HealthStatus,
+    InvitationAuthority, InvitationCreated, InvitationState, InvitationSummary, IpcErrorCode,
+    IpcRole, LifecyclePhase, LocalRequest, LocalUserState, LogEntriesResponse, LogEntry,
+    OmikronStatusResponse, ReconcileAction, ResponseEnvelope, ResponsePayload, ResponseResult,
+    SecretString, StartupPhase, StateSnapshot, StatusResponse, SupervisorKind, TaskSummary,
+    TuCredentialPreview, UpdateStatusResponse, UserDetailResponse, UserDiagnostics,
     UserOperationKind, UserOperationSummary, UserReconcileResult, UserSummary,
 };
-pub use transport::{MAX_MESSAGE_SIZE, read_msg, write_msg};
 
-/// Current IPC protocol version.
-pub const PROTOCOL_VERSION: u16 = 6;
-/// Minimum protocol version this daemon understands.
-pub const MIN_PROTOCOL_VERSION: u16 = 6;
+/// Release compatibility generation for the embedded web UI and its updater readiness endpoint.
+pub const PROTOCOL_VERSION: u16 = 7;
+pub const MIN_PROTOCOL_VERSION: u16 = 7;

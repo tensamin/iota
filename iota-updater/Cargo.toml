@@ -8,6 +8,7 @@ iota-paths = { path = "../iota-paths" }
 iota-ipc = { path = "../iota-ipc" }
 tokio = { version = "1.50.0", features = ["full"] }
 sha2 = "0.11.0"
+hmac = "0.13"
 hex = "*"
 serde = { version = "1.0.228", features = ["derive"] }
 tempfile = "3.27.0"
@@ -18,3 +19,4 @@ reqwest = "0.13.2"
 fs2 = "0.4.3"
 rusqlite = "0.40.0"
 chrono = "0.4.43"
+uuid = { version = "1", features = ["v4"] }

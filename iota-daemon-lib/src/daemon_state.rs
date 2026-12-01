@@ -27,7 +27,7 @@ impl ShutdownReason {
     }
 }
 
-/// Tracks the lifecycle phase of the daemon for IPC visibility.
+/// Tracks the lifecycle phase of the daemon for admin UI visibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartupPhase {
     Starting,
@@ -53,7 +53,7 @@ impl From<StartupPhase> for iota_ipc::StartupPhase {
     }
 }
 
-/* This wrapper exposes daemon state as IPC-safe snapshots while preserving a
+/* This wrapper exposes daemon state as snapshots while preserving a
  * single owned state instance for all daemon subsystems. The cancellation token
  * is the single lifecycle signal, and all subsystems check it instead of a
  * separate boolean. */
@@ -222,14 +222,16 @@ impl DaemonRuntime {
 
     pub fn overall_health(&self) -> iota_ipc::HealthStatus {
         let components = self.components.borrow();
-        if [iota_ipc::ComponentId::Ipc, iota_ipc::ComponentId::Storage]
-            .iter()
-            .any(|id| {
-                components
-                    .get(id)
-                    .is_some_and(|v| v.status == iota_ipc::HealthStatus::Failed)
-            })
-        {
+        if [
+            iota_ipc::ComponentId::AdminUi,
+            iota_ipc::ComponentId::Storage,
+        ]
+        .iter()
+        .any(|id| {
+            components
+                .get(id)
+                .is_some_and(|v| v.status == iota_ipc::HealthStatus::Failed)
+        }) {
             return iota_ipc::HealthStatus::Failed;
         }
         if components.values().any(|v| {
@@ -251,6 +253,7 @@ impl DaemonRuntime {
         StateSnapshot {
             cpu: state.cpu.clone(),
             ram: state.ram.clone(),
+            storage: state.storage.clone(),
             ping: state.ping.clone(),
             net_up: state.net_up.clone(),
             net_down: state.net_down.clone(),
@@ -264,7 +267,7 @@ impl DaemonRuntime {
         }
     }
 
-    pub async fn spawn_system_monitor(&self) {
+    pub async fn spawn_system_monitor(&self, storage_dir: std::path::PathBuf) {
         let runtime = self.clone();
         self.tasks
             .spawn_tracked("system-monitor", async move {
@@ -284,6 +287,11 @@ impl DaemonRuntime {
                     } else {
                         system.used_memory() as f64 / total_memory as f64 * 100.0
                     };
+                    let storage = fs2::statvfs(&storage_dir).ok().and_then(|stats| {
+                        let used = stats.total_space().checked_sub(stats.free_space())? as f64;
+                        let capacity = used + stats.available_space() as f64;
+                        (capacity > 0.0).then(|| used / capacity * 100.0)
+                    });
                     {
                         let mut state = runtime
                             .state
@@ -292,6 +300,11 @@ impl DaemonRuntime {
                             .unwrap_or_else(|error| error.into_inner());
                         state.push_cpu((counter, cpu));
                         state.push_ram((counter, ram));
+                        if let Some(usage) = storage {
+                            state.push_storage(usage);
+                        } else {
+                            state.storage.clear();
+                        }
                         state.sys_info = format!("CPU: {cpu:.1}%  RAM: {ram:.1}%");
                     }
                     counter += 1.0;

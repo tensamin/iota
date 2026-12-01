@@ -2,12 +2,12 @@ mod commands;
 use crate::log_buffer::LogBuffer;
 use crate::{DaemonRuntime, DaemonServices};
 use iota_ipc::{
-    CommunitySummary, ComponentStatusResponse, ConfigResponse, DaemonMessage, ExitIntent,
-    InvitationAuthority, InvitationCreated, InvitationState, InvitationSummary, IpcErrorCode,
-    LocalRequest, LogEntriesResponse, LogEntry, MAX_MESSAGE_SIZE, OmikronStatusResponse,
-    ReconcileAction, ResponseEnvelope, ResponsePayload, ResponseResult, StatusResponse,
-    TaskSummary, UpdateStatusResponse, UserDetailResponse, UserDiagnostics, UserOperationKind,
-    UserOperationSummary, UserReconcileResult, UserSummary,
+    CommunitySummary, ComponentStatusResponse, ConfigResponse, ExitIntent, InvitationAuthority,
+    InvitationCreated, InvitationState, InvitationSummary, IpcErrorCode, LocalRequest,
+    LogEntriesResponse, LogEntry, OmikronStatusResponse, ReconcileAction, ResponseEnvelope,
+    ResponsePayload, ResponseResult, StatusResponse, TaskSummary, UpdateStatusResponse,
+    UserDetailResponse, UserDiagnostics, UserOperationKind, UserOperationSummary,
+    UserReconcileResult, UserSummary,
 };
 use iota_logger::{LogLevel, PrintType, log, log_command, log_event};
 use iota_storage::users::pending_operations::{self, PendingUserOperationKind};
@@ -32,6 +32,7 @@ pub struct PeerContext {
 }
 
 const MAX_LOG_ENTRIES_PER_RESPONSE: usize = 512;
+const MAX_LOG_RESPONSE_BYTES: usize = 1024 * 1024;
 
 fn credential_status(
     residency: &user_manager::UserResidency,
@@ -100,22 +101,17 @@ fn invitation_created_after_mirror(
 
 fn bounded_log_entries(mut entries: Vec<LogEntry>) -> Vec<LogEntry> {
     entries.truncate(MAX_LOG_ENTRIES_PER_RESPONSE);
-    while !entries.is_empty() {
-        let response = DaemonMessage::Response(ResponseEnvelope {
-            request_id: u64::MAX,
-            result: ResponseResult::Ok(ResponsePayload::LogEntries(LogEntriesResponse {
-                entries: entries.clone(),
-            })),
-        });
+    let mut response = LogEntriesResponse { entries };
+    while !response.entries.is_empty() {
         let fits = serde_json::to_vec(&response)
-            .map(|encoded| encoded.len() <= MAX_MESSAGE_SIZE)
+            .map(|encoded| encoded.len() <= MAX_LOG_RESPONSE_BYTES)
             .unwrap_or(false);
         if fits {
-            return entries;
+            break;
         }
-        entries.remove(0);
+        response.entries.remove(0);
     }
-    entries
+    response.entries
 }
 
 #[derive(Clone)]
@@ -172,6 +168,21 @@ impl CommandRouter {
         );
         let result = self.execute(request_id, request).await;
         ResponseEnvelope { request_id, result }
+    }
+
+    pub fn has_omega_accounts(&self) -> bool {
+        self.services.centralized.is_some()
+    }
+
+    pub async fn route_web(&self, request_id: u64, request: LocalRequest) -> ResponseResult {
+        if request.required_role() != IpcRole::Read {
+            log_command!(
+                "request_id={} source=web_admin request={}",
+                request_id,
+                request.log_name()
+            );
+        }
+        self.execute(request_id, request).await
     }
 }
 

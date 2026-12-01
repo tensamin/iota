@@ -5,10 +5,22 @@
 //! working directory.
 use std::env;
 use std::fmt;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::num::ParseIntError;
 use std::path::{Path, PathBuf};
 
 /// Stable machine-wide daemon entry point used by the systemd unit.
 pub const SYSTEM_DAEMON_EXECUTABLE: &str = "/usr/local/libexec/iota/iota-daemon";
+
+pub const DEFAULT_UI_PORT: u16 = 1985;
+
+pub fn ui_address() -> Result<SocketAddrV4, ParseIntError> {
+    let port = match env::var_os("IOTA_UI_PORT") {
+        Some(value) => value.to_string_lossy().parse()?,
+        None => DEFAULT_UI_PORT,
+    };
+    Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scope {
@@ -16,37 +28,24 @@ pub enum Scope {
     System,
 }
 
-/// Compatibility name retained for callers which have not yet been migrated.
-pub type SocketScope = Scope;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum IpcEndpoint {
-    UnixSocket(PathBuf),
-    WindowsPipe(String),
-}
-
 #[derive(Debug)]
 pub enum PathError {
     MissingPlatformDirectory(&'static str),
-    MissingRequiredOverride(&'static str),
     EmptyOverride(&'static str),
     RelativeOverride {
         variable: &'static str,
         value: PathBuf,
     },
-    InvalidPipeName(String),
     UnsupportedScope,
 }
 impl fmt::Display for PathError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingPlatformDirectory(name) => write!(f, "missing platform directory: {name}"),
-            Self::MissingRequiredOverride(name) => write!(f, "{name} must be set"),
             Self::EmptyOverride(name) => write!(f, "{name} must not be empty"),
             Self::RelativeOverride { variable, value } => {
                 write!(f, "{variable} must be absolute, got {}", value.display())
             }
-            Self::InvalidPipeName(name) => write!(f, "invalid Windows pipe name: {name}"),
             Self::UnsupportedScope => write!(f, "this path scope is unsupported on this platform"),
         }
     }
@@ -67,7 +66,6 @@ pub struct IotaPaths {
     /// Directory containing static web assets (not its parent).
     pub asset_dir: PathBuf,
     pub install_root: PathBuf,
-    pub ipc_endpoint: IpcEndpoint,
 }
 
 impl IotaPaths {
@@ -91,7 +89,8 @@ impl IotaPaths {
             .unwrap_or(defaults.cache_dir);
         let runtime_dir = override_first(&["IOTA_RUNTIME_DIR"])?
             .or_else(|| data_root.as_ref().map(|root| root.join("runtime")))
-            .or(defaults.runtime_dir);
+            .or(defaults.runtime_dir)
+            .or_else(|| Some(state_dir.join("runtime")));
         let log_dir = override_first(&["IOTA_LOG_DIR"])?
             .or_else(|| data_root.as_ref().map(|root| root.join("logs")))
             .unwrap_or(defaults.log_dir);
@@ -103,11 +102,6 @@ impl IotaPaths {
             .unwrap_or(defaults.install_root);
         let config_file = override_first(&["IOTA_CONFIG_FILE"])?
             .unwrap_or_else(|| config_dir.join("config.yaml"));
-        let ipc_endpoint = resolve_ipc(scope, defaults.ipc_endpoint, data_root.as_deref())?;
-        let runtime_dir = runtime_dir.or_else(|| match &ipc_endpoint {
-            IpcEndpoint::UnixSocket(path) => path.parent().map(Path::to_path_buf),
-            IpcEndpoint::WindowsPipe(_) => None,
-        });
         Ok(Self {
             scope,
             config_dir,
@@ -120,7 +114,6 @@ impl IotaPaths {
             log_dir,
             asset_dir,
             install_root,
-            ipc_endpoint,
         })
     }
 
@@ -129,6 +122,9 @@ impl IotaPaths {
     }
     pub fn keyring_file(&self) -> PathBuf {
         self.identity_dir.join("iota.mk")
+    }
+    pub fn web_token_file(&self) -> PathBuf {
+        self.state_dir.join("web-token")
     }
     pub fn update_staging_dir(&self) -> PathBuf {
         self.cache_dir.join("updates/staging")
@@ -142,11 +138,8 @@ impl IotaPaths {
             .map(|p| p.join("update.lock"))
             .ok_or(PathError::MissingPlatformDirectory("runtime directory"))
     }
-    pub fn daemon_lock_file(&self) -> Result<PathBuf, PathError> {
-        self.runtime_dir
-            .as_ref()
-            .map(|p| p.join("daemon.lock"))
-            .ok_or(PathError::MissingPlatformDirectory("runtime directory"))
+    pub fn daemon_lock_file(&self) -> PathBuf {
+        self.state_dir.join("daemon.lock")
     }
     pub fn prepare_writable_directories(&self) -> std::io::Result<()> {
         for directory in [
@@ -270,7 +263,6 @@ struct Defaults {
     log_dir: PathBuf,
     asset_dir: PathBuf,
     install_root: PathBuf,
-    ipc_endpoint: Option<IpcEndpoint>,
 }
 impl Defaults {
     fn for_scope(scope: Scope) -> Result<Self, PathError> {
@@ -286,7 +278,6 @@ impl Defaults {
                         log_dir: "/var/log/iota".into(),
                         asset_dir: "/usr/local/share/iota/web".into(),
                         install_root: "/usr/local/libexec/iota".into(),
-                        ipc_endpoint: Some(IpcEndpoint::UnixSocket("/run/iota/iota.sock".into())),
                     })
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -315,7 +306,6 @@ fn user_defaults() -> Result<Defaults, PathError> {
         log_dir: state_base.join("iota/logs"),
         asset_dir: data_base.join("iota/web"),
         install_root: data_base.join("iota/bin"),
-        ipc_endpoint: None,
     })
 }
 #[cfg(windows)]
@@ -334,9 +324,6 @@ fn user_defaults() -> Result<Defaults, PathError> {
         log_dir: local.join("logs"),
         asset_dir: local.join("data"),
         install_root: local.join("bin"),
-        ipc_endpoint: Some(IpcEndpoint::WindowsPipe(
-            r"\\.\pipe\Tensamin.Iota.User".into(),
-        )),
     })
 }
 
@@ -367,35 +354,6 @@ fn override_first(names: &[&'static str]) -> Result<Option<PathBuf>, PathError> 
     }
     Ok(None)
 }
-fn resolve_ipc(
-    scope: Scope,
-    default: Option<IpcEndpoint>,
-    data_root: Option<&Path>,
-) -> Result<IpcEndpoint, PathError> {
-    #[cfg(unix)]
-    {
-        if let Some(path) = absolute_env("IOTA_SOCKET")? {
-            return Ok(IpcEndpoint::UnixSocket(path));
-        }
-        if let Some(root) = data_root {
-            return Ok(IpcEndpoint::UnixSocket(root.join("runtime/iota.sock")));
-        }
-        if scope == Scope::User {
-            return Err(PathError::MissingRequiredOverride("IOTA_SOCKET"));
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Some(name) = env::var_os("IOTA_PIPE") {
-            let name = name.to_string_lossy().into_owned();
-            if !name.starts_with(r"\\.\pipe\") {
-                return Err(PathError::InvalidPipeName(name));
-            }
-            return Ok(IpcEndpoint::WindowsPipe(name));
-        }
-    }
-    default.ok_or(PathError::UnsupportedScope)
-}
 fn create_directory(path: &Path, private: bool) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -417,24 +375,6 @@ pub fn config_dir() -> PathBuf {
     IotaPaths::resolve(Scope::User)
         .expect("resolve Iota user paths")
         .config_dir
-}
-pub fn socket_override() -> Option<PathBuf> {
-    absolute_env("IOTA_SOCKET").ok().flatten()
-}
-pub fn socket_path(scope: SocketScope) -> PathBuf {
-    match IotaPaths::resolve(scope)
-        .expect("resolve Iota paths")
-        .ipc_endpoint
-    {
-        IpcEndpoint::UnixSocket(path) => path,
-        IpcEndpoint::WindowsPipe(_) => panic!("Windows IPC endpoint is not a filesystem path"),
-    }
-}
-pub fn socket_lock_path(scope: SocketScope) -> PathBuf {
-    IotaPaths::resolve(scope)
-        .expect("resolve Iota paths")
-        .daemon_lock_file()
-        .expect("runtime directory")
 }
 /// The compatibility installation helpers describe the machine installation,
 /// not a user's data directory.  Per-user launchers should keep an
@@ -481,9 +421,6 @@ pub fn updater_executable() -> PathBuf {
         .expect("valid IOTA_UPDATER_PATH")
         .unwrap_or_else(|| install_root().join("current/bin/iota-updater"))
 }
-pub fn daemon_endpoints() -> Vec<PathBuf> {
-    vec![socket_path(Scope::User), socket_path(Scope::System)]
-}
 
 #[cfg(test)]
 mod tests {
@@ -529,7 +466,6 @@ mod tests {
             log_dir: state.join("logs"),
             asset_dir: root.join("data/web"),
             install_root: root.join("bin"),
-            ipc_endpoint: IpcEndpoint::UnixSocket(root.join("runtime/iota.sock")),
             state_dir: state.clone(),
         };
         std::fs::create_dir_all(state.join("users")).unwrap();
@@ -564,9 +500,5 @@ mod tests {
         assert_eq!(paths.cache_dir, root.join("cache"));
         assert_eq!(paths.log_dir, root.join("logs"));
         assert_eq!(paths.runtime_dir, Some(root.join("runtime")));
-        assert_eq!(
-            paths.ipc_endpoint,
-            IpcEndpoint::UnixSocket(root.join("runtime/iota.sock"))
-        );
     }
 }

@@ -7,18 +7,15 @@ Publishing belongs to prod-pins. Iota only builds and verifies release inputs.
 Run as root for the unmanaged system installation:
 
 ```sh
-iota update channel stable
-iota update channel canary
-iota update check
-iota update apply
+/usr/local/libexec/iota/current/bin/iota-updater channel
+/usr/local/libexec/iota/current/bin/iota-updater check
+/usr/local/libexec/iota/current/bin/iota-updater apply
 ```
 
-`iota update channel` shows the installed channel. Selecting the same channel is
-idempotent; switching an existing installation to another channel is rejected.
-Install the bundle for the intended channel instead. The standalone `iota-updater`
-supports the same commands. Check and apply read `/etc/iota/update.env` directly,
-including the pinned public key and key ID. Process environment cannot replace
-the trust configuration or per-channel anti-replay state.
+`iota-updater channel` shows the installed channel. Install the bundle for the
+intended channel to switch channels. Check and apply read `/etc/iota/update.env`
+directly, including the pinned public key and key ID. Process environment
+cannot replace the trust configuration or per-channel anti-replay state.
 
 The manifest URL is
 `https://github.com/TensaminDev/Production-Pins/releases/download/CHANNEL/iota-update-linux-ARCH.json`.
@@ -30,10 +27,28 @@ rollback remains respected.
 
 The ZIP installer installs the bundle's channel and public key in `update.env`
 and enables `iota-update.timer`. It checks hourly with up to 15 minutes of jitter,
-starting five minutes after boot. `iota update apply` also works manually.
+starting five minutes after boot.
 Production-Pins signs metadata valid for 90 days. Immutable release binaries are
 referenced by the moving channel manifests; expired or invalid signatures are
 rejected before activation.
+
+## Install or migrate a system service
+
+Run `iota-bundle install BUNDLE.zip` as root with a trusted release bundle.
+Use this command to migrate a socket-based installation to the web release.
+The installer starts the always-on `iota-daemon.service` and verifies HTTP
+readiness before removing the old socket unit. If startup fails, it restores
+the previous service configuration and brings the daemon and socket back up
+if they were active.
+Recover any interrupted update with the installed updater before migrating.
+
+The web release uses compatibility generation 7 in the signed manifest's
+`supported_ipc_min` and `supported_ipc_max` fields. This prevents binary-only
+updates or rollbacks across the service change. The updater verifies daemon
+readiness over loopback HTTP with a challenge authenticated by a daemon key.
+The terms screen is available before the node goes online. If you set
+`IOTA_UI_PORT` in `/etc/iota/update.env` for both services, bundle installs keep
+that port. Pass the same port to manual `iota-updater apply` runs.
 
 ## Release script contracts
 
@@ -51,6 +66,12 @@ Use an immutable release BASE_URL in prod-pins. Upload the binaries there as
 `iota-linux-ARCH`, `iota-daemon-linux-ARCH` and `iota-updater-linux-ARCH`.
 The signed artifact paths remain `bin/iota`, `bin/iota-daemon` and
 `bin/iota-updater`, with SHA-256 hashes and byte lengths.
+Distribute the `iota-bundle` installer alongside the ZIP for each architecture.
+The installer creates `/run/iota` through systemd-tmpfiles for the updater lock.
+The lock must survive daemon restarts during an update.
+The updater readiness key at `/var/lib/iota/web-token` is readable by root
+and the service account. Server tokens are printed in the
+daemon log. The old `iota-operators` group is retired.
 
 Publish the manifest and signature under each mutable `stable` or `canary`
 release as `iota-update-linux-ARCH.json` and `iota-update-linux-ARCH.json.sig`.

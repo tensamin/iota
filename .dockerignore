@@ -1,0 +1,4 @@
+.git
+target
+web-ui/dist
+web-ui/node_modules

@@ -44,7 +44,10 @@ jobs:
         run: nix develop -c cargo test -p iota-opaque -p omikron-connector --locked --all-features
 
       - name: Check release binaries
-        run: nix develop -c cargo check -p iota -p iota-daemon -p iota-updater -p iota-installer --locked
+        run: |
+          nix develop -c pnpm --dir web-ui install --frozen-lockfile
+          nix develop -c pnpm --dir web-ui run build
+          nix develop -c cargo check -p iota -p iota-daemon -p iota-updater -p iota-installer --locked
 
       - name: Check updater and installer formatting
         run: nix develop -c cargo fmt -p iota-updater -p iota-installer -p iota --check

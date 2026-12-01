@@ -31,6 +31,19 @@ pub struct Artifact {
 pub fn canonical_bytes(manifest: &ReleaseManifest) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(manifest)?)
 }
+
+pub fn verify_same_release(
+    mut installed: ReleaseManifest,
+    candidate: &ReleaseManifest,
+) -> Result<()> {
+    installed.published_at.clone_from(&candidate.published_at);
+    installed.expires_at.clone_from(&candidate.expires_at);
+    if canonical_bytes(&installed)? != canonical_bytes(candidate)? {
+        bail!("existing release version has different signed metadata");
+    }
+    Ok(())
+}
+
 pub fn verify_signature(
     manifest: &ReleaseManifest,
     signature: &[u8],

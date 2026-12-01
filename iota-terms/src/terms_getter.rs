@@ -35,15 +35,6 @@ pub fn get_link(terms_type: Type) -> String {
     )
 }
 
-/*
- * The legal service exposes only its latest raw documents. Keep this helper
- * for the dormant pre-emptive-acceptance UI until it has a source of future
- * document versions again.
- */
-pub fn get_newest_link(terms_type: Type) -> String {
-    get_link(terms_type)
-}
-
 pub async fn get_current_docs() -> Option<(LegalDocument, LegalDocument, LegalDocument)> {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     let (eula, tos, privacy) = tokio::join!(
@@ -58,15 +49,6 @@ pub async fn get_current_docs() -> Option<(LegalDocument, LegalDocument, LegalDo
         LegalDocument::from_raw(Type::PP, privacy?, timestamp),
     ))
 }
-
-/*
- * Future documents are unavailable from the raw endpoint. Restore this API
- * with the pre-emptive-acceptance flow when the service provides them again.
- *
-pub async fn get_newest_docs() -> Option<(Doc, Doc, Doc)> {
-    None
-}
-*/
 
 pub async fn get_terms(terms_type: Type) -> Option<String> {
     reqwest::get(format!(

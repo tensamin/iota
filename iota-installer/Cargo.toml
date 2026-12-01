@@ -9,3 +9,4 @@ tempfile = "3"
 zip = "6"
 serde_json = "1"
 iota-paths = { path = "../iota-paths" }
+iota-updater = { path = "../iota-updater" }

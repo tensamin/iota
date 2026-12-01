@@ -42,8 +42,6 @@ pub enum ConfigError {
     MissingRelayRouterCertificate,
     #[error("web MTP session limits must be greater than zero")]
     InvalidMaxMtpSessions,
-    #[error("max_ipc_clients must be greater than zero")]
-    InvalidMaxIpcClients,
     #[error("invalid storage limit: {0}")]
     InvalidStorageLimit(&'static str),
     #[error("invalid max_relay_future_skew_millis")]
@@ -77,8 +75,8 @@ pub struct IotaConfig {
     pub private_key: Option<String>,
     #[serde(default = "default_read_receipts_enabled")]
     pub read_receipts_enabled: bool,
-    #[serde(default = "default_max_ipc_clients")]
-    pub max_ipc_clients: usize,
+    #[serde(default, skip_serializing)]
+    pub max_ipc_clients: Option<usize>,
     #[serde(default)]
     pub storage_limits: StorageLimits,
     #[serde(default = "default_max_relay_future_skew_millis")]
@@ -239,10 +237,6 @@ const fn default_read_receipts_enabled() -> bool {
     true
 }
 
-const fn default_max_ipc_clients() -> usize {
-    64
-}
-
 const fn default_max_relay_future_skew_millis() -> u64 {
     5 * 60 * 1_000
 }
@@ -261,7 +255,7 @@ impl Default for IotaConfig {
             public_key: None,
             private_key: None,
             read_receipts_enabled: default_read_receipts_enabled(),
-            max_ipc_clients: default_max_ipc_clients(),
+            max_ipc_clients: None,
             storage_limits: StorageLimits::default(),
             max_relay_future_skew_millis: default_max_relay_future_skew_millis(),
         }
@@ -392,9 +386,6 @@ pub fn validate_config(config: &IotaConfig) -> Result<(), ConfigError> {
     if config.web.max_mtp_sessions == 0 || config.web.max_mtp_sessions_per_user == 0 {
         return Err(ConfigError::InvalidMaxMtpSessions);
     }
-    if config.max_ipc_clients == 0 {
-        return Err(ConfigError::InvalidMaxIpcClients);
-    }
     if config.max_relay_future_skew_millis > super::relay_replay::MAX_RELAY_FUTURE_SKEW_MILLIS {
         return Err(ConfigError::InvalidRelayFutureSkew);
     }
@@ -508,14 +499,6 @@ pub fn modify_config_value(key: &str, value: &str) -> Result<(), &'static str> {
             modify_config(|cfg| cfg.read_receipts_enabled = parsed);
             Ok(())
         }
-        "max_ipc_clients" => {
-            let parsed: usize = value.parse().map_err(|_| "invalid max_ipc_clients")?;
-            if parsed == 0 {
-                return Err("max_ipc_clients must be greater than zero");
-            }
-            modify_config(|cfg| cfg.max_ipc_clients = parsed);
-            Ok(())
-        }
         "web.mode" => {
             let mode = match value {
                 "disabled" => WebMode::Disabled,
@@ -598,15 +581,13 @@ mod tests {
     }
 
     #[test]
-    fn zero_ipc_capacity_is_rejected() {
-        let config = IotaConfig {
-            max_ipc_clients: 0,
-            ..IotaConfig::default()
-        };
-        assert!(matches!(
-            validate_config(&config),
-            Err(ConfigError::InvalidMaxIpcClients)
-        ));
+    fn legacy_ipc_capacity_is_accepted_on_read() {
+        let config = parse_config(Path::new("config.yaml"), "max_ipc_clients: 64\n").unwrap();
+        assert!(
+            !serde_yaml::to_string(&config)
+                .unwrap()
+                .contains("max_ipc_clients")
+        );
     }
 
     #[test]

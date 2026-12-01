@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 async-trait = "0.1.89"
 base64 = "0.22"
+fs2 = "0.4.3"
 hex = "0.4"
 iota-ipc = { path = "../iota-ipc" }
 iota-auth = { path = "../iota-auth" }

@@ -9,7 +9,6 @@ members = [
     "iota-updater",
     "iota-terms",
     "iota-state",
-    "iota-cli",
     "iota",
     "iota-daemon",
     "iota-daemon-lib",
@@ -19,10 +18,8 @@ members = [
     "web-ui",
     "iota-logger",
     "iota-util",
-    "iota-process-manager",
     "iota-paths",
     "iota-installer",
-    "iota-core",
     "iota-opaque",
 ]
 exclude = ["communities"]

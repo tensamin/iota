@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// IPC credentials are supplied by the interactive CLI, never a daemon-side
-/// path lookup.  Debug is deliberately redacted because command routing logs
-/// the request value.
+/// Redact credentials in command and response debug output.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct SecretString(pub String);
 
@@ -10,33 +8,6 @@ impl std::fmt::Debug for SecretString {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("<redacted>")
     }
-}
-
-// ---------------------------------------------------------------------------
-// Client → Daemon
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
-pub enum ClientMessage {
-    Hello {
-        supported_versions: Vec<u16>,
-    },
-    Subscribe {
-        log_classes: Vec<String>,
-        metric_interval_ms: Option<u64>,
-    },
-    Request(RequestEnvelope),
-    Ping {
-        seq: u64,
-    },
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct RequestEnvelope {
-    pub request_id: u64,
-    pub protocol_version: u16,
-    pub request: LocalRequest,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -240,46 +211,6 @@ pub enum ExitIntent {
     Restart,
 }
 
-// ---------------------------------------------------------------------------
-// Daemon → Client
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
-pub enum DaemonMessage {
-    HelloAck(HelloAck),
-    /// Confirms that the server has installed this connection's subscription.
-    Subscribed,
-    LogEntry(LogEntry),
-    StateUpdate(StateSnapshot),
-    MetricSample(MetricSample),
-    Response(ResponseEnvelope),
-    Pong {
-        seq: u64,
-    },
-    LifecycleEvent(LifecycleEvent),
-    Gap {
-        skipped: u64,
-    },
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct HelloAck {
-    pub protocol_version: u16,
-    pub daemon_version: String,
-    pub instance_id: String,
-    pub startup_phase: StartupPhase,
-    pub capabilities: Vec<String>,
-    #[serde(default)]
-    pub lifecycle: LifecyclePhase,
-    #[serde(default)]
-    pub health: HealthStatus,
-    #[serde(default)]
-    pub deployment_mode: DeploymentMode,
-    #[serde(default)]
-    pub supervisor: SupervisorKind,
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ResponseEnvelope {
     pub request_id: u64,
@@ -446,6 +377,8 @@ pub struct UserSummary {
     pub data_present: bool,
     pub credential_status: CredentialStatus,
     #[serde(default)]
+    pub password_login_enrolled: Option<bool>,
+    #[serde(default)]
     pub pending_operation: Option<UserOperationSummary>,
 }
 
@@ -551,7 +484,7 @@ impl std::fmt::Display for IpcErrorCode {
             Self::Timeout => "the daemon did not respond in time",
             Self::Cancelled => "the daemon cancelled the request",
             Self::Unauthorized => {
-                "the daemon denied this operation because the IPC account lacks the required role"
+                "the daemon denied this operation because the operator lacks the required role"
             }
             Self::InternalFailure => "the daemon encountered an internal failure",
         })
@@ -616,6 +549,7 @@ mod error_tests {
             state: LocalUserState::Managed,
             data_present: true,
             credential_status: CredentialStatus::LocalPresent,
+            password_login_enrolled: None,
             pending_operation: Some(UserOperationSummary {
                 operation: UserOperationKind::Purge,
                 phase: "database_purged".into(),
@@ -638,22 +572,6 @@ mod error_tests {
 
         assert!(summary.pending_operation.is_none());
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
-pub enum LifecycleEvent {
-    StateChanged(ConnectionStatus),
-    Shutdown { reason: String },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConnectionStatus {
-    Connected,
-    Reconnecting,
-    Degraded,
-    Disconnected,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -691,7 +609,7 @@ pub enum HealthStatus {
 #[serde(rename_all = "snake_case")]
 pub enum ComponentId {
     Storage,
-    Ipc,
+    AdminUi,
     Omikron,
     Web,
     Updater,
@@ -700,10 +618,6 @@ pub enum ComponentId {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeploymentMode {
-    SessionChild,
-    UiAutoStart,
-    UserService,
-    SystemSocketActivated,
     SystemAlwaysOn,
     #[default]
     External,
@@ -714,9 +628,7 @@ pub enum DeploymentMode {
 pub enum SupervisorKind {
     #[default]
     None,
-    IotaUi,
     Systemd,
-    External,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -742,6 +654,8 @@ pub struct LogEntry {
 pub struct StateSnapshot {
     pub cpu: Vec<(f64, f64)>,
     pub ram: Vec<(f64, f64)>,
+    #[serde(default)]
+    pub storage: Vec<(f64, f64)>,
     pub ping: Vec<(f64, f64)>,
     pub net_up: Vec<(f64, f64)>,
     pub net_down: Vec<(f64, f64)>,
@@ -758,13 +672,4 @@ pub struct StateSnapshot {
     pub overall_health: HealthStatus,
     #[serde(default)]
     pub components: std::collections::BTreeMap<ComponentId, ComponentHealth>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct MetricSample {
-    pub cpu: Option<f64>,
-    pub ram: Option<f64>,
-    pub ping: Option<f64>,
-    pub net_up: Option<f64>,
-    pub net_down: Option<f64>,
 }

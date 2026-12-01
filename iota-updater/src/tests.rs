@@ -31,7 +31,6 @@ fn test_paths(root: &Path) -> iota_paths::IotaPaths {
         log_dir: root.join("logs"),
         asset_dir: root.join("web"),
         install_root: root.join("install"),
-        ipc_endpoint: iota_paths::IpcEndpoint::UnixSocket(root.join("run/iota.sock")),
     }
 }
 
@@ -321,9 +320,15 @@ fn update_state_is_replaced_atomically() {
 }
 
 #[tokio::test]
-async fn readiness_probe_checks_ipc_state_and_running_executable() {
+async fn readiness_probe_checks_http_state_and_running_executable() {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
     let directory = tempfile::tempdir().unwrap();
-    let socket = directory.path().join("iota.sock");
+    let token_file = directory.path().join("web-token");
+    let token = "0123456789abcdef0123456789abcdef";
+    fs::write(&token_file, format!("{token}\n")).unwrap();
     let release = directory.path().join("versions/1.2.3");
     fs::create_dir_all(release.join("bin")).unwrap();
     std::os::unix::fs::symlink(
@@ -331,35 +336,60 @@ async fn readiness_probe_checks_ipc_state_and_running_executable() {
         release.join("bin/iota-daemon"),
     )
     .unwrap();
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let hello = read_msg::<_, ClientMessage>(&mut stream).await.unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { .. }));
-        write_msg(
-            &mut stream,
-            &DaemonMessage::HelloAck(iota_ipc::HelloAck {
-                protocol_version: PROTOCOL_VERSION,
-                daemon_version: "test".into(),
-                instance_id: "test".into(),
-                startup_phase: StartupPhase::Ready,
-                capabilities: Vec::new(),
-                lifecycle: iota_ipc::LifecyclePhase::Ready,
-                health: HealthStatus::Degraded,
-                deployment_mode: iota_ipc::DeploymentMode::default(),
-                supervisor: iota_ipc::SupervisorKind::default(),
-            }),
-        )
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
+    let std::net::SocketAddr::V4(ui_address) = listener.local_addr().unwrap() else {
+        unreachable!();
+    };
+    let server = tokio::spawn(async move {
+        for (status, authenticated) in [
+            ("204 No Content", false),
+            ("503 Service Unavailable", true),
+            ("204 No Content", true),
+        ] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "GET /healthz HTTP/1.1\r\n");
+            let mut challenge = None;
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if let Some(value) = line.strip_prefix("x-iota-health-challenge: ") {
+                    challenge = Some(value.trim_end().to_owned());
+                }
+            }
+            let mut proof = String::new();
+            if authenticated {
+                let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).unwrap();
+                mac.update(challenge.unwrap().as_bytes());
+                proof = format!(
+                    "X-Iota-Health-Proof: {}\r\n",
+                    hex::encode(mac.finalize().into_bytes())
+                );
+            }
+            stream
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n{proof}\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
     });
     wait_for_ready_daemon(
-        &socket,
         &release,
+        &token_file,
         &CurrentProcessSupervisor,
         &ActivationPolicy {
             timeout: Duration::from_secs(1),
             retry_interval: Duration::from_millis(10),
+            ui_address,
         },
     )
     .await
@@ -411,6 +441,7 @@ async fn interrupted_selected_candidate_is_restored_and_marked_failed() {
         &ActivationPolicy {
             timeout: Duration::from_secs(1),
             retry_interval: Duration::from_millis(10),
+            ui_address: iota_paths::ui_address().unwrap(),
         },
     )
     .await
