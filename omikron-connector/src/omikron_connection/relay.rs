@@ -81,7 +81,7 @@ impl OmikronConnection {
                 .map(|attempt| format!("{}:{}", self.connection_id, attempt.generation))
                 .unwrap_or_else(|| self.connection_id.to_string()),
         };
-        let frame = if frame.get_data(DataType::Status).as_str()
+        let (frame, reply) = if frame.get_data(DataType::Status).as_str()
             == Some("tensamin-hosted-native-v1")
         {
             let forwarded = (|| {
@@ -149,9 +149,46 @@ impl OmikronConnection {
                 lease: lease.0.clone(),
             };
             authorization = Some(lease);
-            original
+            (original, None)
         } else {
-            frame
+            let keyring = self.keyring.read().await.clone();
+            let opened = match keyring {
+                Some(keyring) => crate::sealed_relay::open(&frame, &keyring),
+                None => Err(iota_connection::connection_handler::RouteError::Delivery(
+                    "local relay key is unavailable".into(),
+                )),
+            };
+            let (original, cipher) = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    log!("Sealed relay opening failed: {error}");
+                    self.send_message(&error_response(
+                        &request,
+                        CommunicationType::ErrorInvalidData,
+                    ))
+                    .await
+                    .ok();
+                    return;
+                }
+            };
+            (original, Some(cipher))
+        };
+        let protect_response = |response| match &reply {
+            Some(reply) => reply.seal(&request, response).unwrap_or_else(|error| {
+                log!("Sealed relay reply failed: {error}");
+                error_response(&request, CommunicationType::ErrorInternal)
+            }),
+            None => response,
+        };
+        let relay_error = |error| {
+            let error_request = if reply.is_some() { &frame } else { &request };
+            let mut response =
+                iota_connection::relay_service::relay_error_response(error_request, error);
+            if let Some(nonce) = nonce {
+                response =
+                    response.add_typed_default(DataType::Uuid, DataValue::Str(nonce.to_string()));
+            }
+            protect_response(response)
         };
         // Signature/key resolution is disposable. Once acceptance starts, the
         // tracked handler owns the mutation until its durable continuation is
@@ -164,14 +201,13 @@ impl OmikronConnection {
         let verified = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return,
-            result = relay.prepare_relay(&source, frame) => match result {
+            result = relay.prepare_relay(&source, frame.clone()) => match result {
                 Ok(verified) => verified,
                 Err(error) => {
                     log!("Relay preparation failed: {error:?}");
                     if let Some(authorization) = authorization.as_ref()
                         && authorization.revoke().is_err() { return; }
-                    let mut response = iota_connection::relay_service::relay_error_response(&request, &error);
-                    if let Some(nonce) = nonce { response = response.add_typed_default(DataType::Uuid, DataValue::Str(nonce.to_string())); }
+                    let response = relay_error(&error);
                     tokio::select! { _ = cancellation.cancelled() => {}, _ = self.send_message(&response) => {} }
                     return;
                 }
@@ -224,7 +260,7 @@ impl OmikronConnection {
                     } else {
                         response
                     };
-                    if let Err(error) = self.send_message(&response).await {
+                    if let Err(error) = self.send_message(&protect_response(response)).await {
                         log!("Relay outcome delivery failed: {error}");
                     }
                 }
@@ -239,12 +275,7 @@ impl OmikronConnection {
             }
             Err(error) => {
                 log!("Relay service rejected Omikron ingress: {error:?}");
-                let mut response =
-                    iota_connection::relay_service::relay_error_response(&request, &error);
-                if let Some(nonce) = nonce {
-                    response = response
-                        .add_typed_default(DataType::Uuid, DataValue::Str(nonce.to_string()));
-                }
+                let response = relay_error(&error);
                 tokio::select! { _ = cancellation.cancelled() => {}, _ = self.send_message(&response) => {} }
             }
         }

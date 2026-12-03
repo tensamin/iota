@@ -4,6 +4,7 @@ pub mod omega_discovery;
 pub mod omikron_connection;
 mod password;
 pub mod router;
+mod sealed_relay;
 pub mod user_ops;
 
 pub use client::{OmikronClient, OmikronError, OmikronStartupError};

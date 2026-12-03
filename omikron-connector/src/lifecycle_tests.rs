@@ -427,7 +427,10 @@ async fn reader_stop_cancels_inflight_relay_identity_preparation() {
     .unwrap()
     .into_frame(7)
     .unwrap();
-    transport.peer.sender.send(&frame).await.unwrap();
+    *connector.keyring.write().await = Some(node.keyring());
+    let (sealed, _) =
+        crate::sealed_relay::seal(&frame, node.node_id(), &node.public_keys()).unwrap();
+    transport.peer.sender.send(&sealed).await.unwrap();
     timeout(NETWORK_BUDGET, blocked.entered.notified())
         .await
         .expect("real Relay dispatch enters identity preparation");
@@ -535,7 +538,11 @@ async fn committed_relay_survives_blocked_local_sink_and_cancelled_maintenance_r
         response.get_data(DataType::ReceiptComplete).as_bool(),
         Some(true)
     );
-    transport.peer.sender.send(&frame).await.unwrap();
+    *connector.keyring.write().await = Some(fixture.node.keyring());
+    let (sealed, reply) =
+        crate::sealed_relay::seal(&frame, fixture.node.node_id(), &fixture.node.public_keys())
+            .unwrap();
+    transport.peer.sender.send(&sealed).await.unwrap();
     timeout(NETWORK_BUDGET, blocked.entered.notified())
         .await
         .expect("Relay acceptance commits before local delivery blocks");
@@ -544,6 +551,8 @@ async fn committed_relay_survives_blocked_local_sink_and_cancelled_maintenance_r
         .unwrap()
         .unwrap();
     assert!(acknowledgement.is_type(CommunicationType::Success));
+    assert!(acknowledgement.payload().as_bytes_slice().is_some());
+    let acknowledgement = reply.open(&frame, &acknowledgement).unwrap();
     assert_eq!(acknowledgement.id(), frame.id());
     assert_eq!(
         acknowledgement.get_data(DataType::RelayMessageId).as_str(),
@@ -1133,7 +1142,10 @@ async fn real_relay_handler_panic_is_observed_and_shutdown_failure_stays_sticky(
     .unwrap()
     .into_frame(7)
     .unwrap();
-    transport.peer.sender.send(&frame).await.unwrap();
+    *connector.keyring.write().await = Some(node.keyring());
+    let (sealed, _) =
+        crate::sealed_relay::seal(&frame, node.node_id(), &node.public_keys()).unwrap();
+    transport.peer.sender.send(&sealed).await.unwrap();
     timeout(NETWORK_BUDGET, async {
         while !connector.worker_failed.load(Ordering::Acquire) {
             tokio::task::yield_now().await;

@@ -44,6 +44,33 @@ impl SqliteNodeDirectory {
         .transpose()
     }
 
+    pub async fn relay_destination_key(
+        &self,
+        node: &IotaNodeId,
+    ) -> Result<PublicKeyBundle, IdentityError> {
+        let node = node.clone();
+        crate::blocking::identity_lookup(move || {
+            // The queue binds the destination to a key fingerprint independently of discovery expiry.
+            let encoded: Option<String> = db::with_db(|connection| {
+                Ok(connection
+                    .query_row(
+                        "SELECT k.public_key FROM node_directory n JOIN node_keys k
+                     ON k.node_id = n.node_id AND k.source_revision = n.descriptor_revision
+                     WHERE n.node_id = ?1",
+                        [node.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()?)
+            })
+            .map_err(storage_error)?;
+            let key = encoded.ok_or(IdentityError::NotFound)?;
+            public_key_bundle_from_base64(&key).ok_or_else(|| {
+                IdentityError::InvalidDescriptor("stored node key is invalid".into())
+            })
+        })
+        .await
+    }
+
     pub fn ensure_local_descriptor(
         &self,
         identity: &LocalNodeIdentity,

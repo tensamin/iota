@@ -1,18 +1,24 @@
 use async_trait::async_trait;
 use iota_connection::connection_handler::{PeerRouter, RouteDestination, RouteError, RouteOutcome};
+use iota_identity::{IdentityError, NodeIdentityResolver};
+use iota_storage::node_directory::SqliteNodeDirectory;
 use mtp::codec::{CommunicationType, CommunicationValue};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{OmikronClient, OmikronError};
+use crate::{OmikronClient, OmikronError, sealed_relay};
 
 pub struct OmikronPeerRouter {
     client: Arc<dyn OmikronClient>,
+    nodes: Arc<dyn NodeIdentityResolver>,
 }
 
 impl OmikronPeerRouter {
     pub fn new(client: Arc<dyn OmikronClient>) -> Self {
-        Self { client }
+        Self {
+            client,
+            nodes: Arc::new(SqliteNodeDirectory),
+        }
     }
 }
 
@@ -28,16 +34,36 @@ impl PeerRouter for OmikronPeerRouter {
                 "legacy numeric relay routing is unsupported".into(),
             ));
         };
-        let declared = iota_connection::federated_relay::parse_wire(&frame)
-            .map_err(|error| RouteError::Delivery(format!("invalid relay envelope: {error}")))?;
-        if declared.destination != node.as_str() {
-            return Err(RouteError::Delivery(
-                "signed relay destination does not match its route target".into(),
-            ));
+        if frame.payload().as_encrypted().is_none() {
+            let declared =
+                iota_connection::federated_relay::parse_wire(&frame).map_err(|error| {
+                    RouteError::Delivery(format!("invalid relay envelope: {error}"))
+                })?;
+            if declared.destination != node.as_str() {
+                return Err(RouteError::Delivery(
+                    "signed relay destination does not match its route target".into(),
+                ));
+            }
         }
+        let keys = match self.nodes.resolve_node(node).await {
+            Ok(resolved) => resolved
+                .public_keys
+                .into_iter()
+                .next()
+                .ok_or(IdentityError::NotFound),
+            Err(IdentityError::Unavailable(_)) => {
+                SqliteNodeDirectory.relay_destination_key(node).await
+            }
+            Err(error) => Err(error),
+        }
+        .map_err(|error| {
+            RouteError::Delivery(format!("destination Iota key is unavailable: {error}"))
+        })?;
+        let (sealed, reply) = sealed_relay::seal(&frame, node, &keys)?;
+
         let response = match self
             .client
-            .await_response(&frame, Duration::from_secs(20))
+            .await_response(&sealed, Duration::from_secs(20))
             .await
         {
             Ok(response) => response,
@@ -53,6 +79,12 @@ impl PeerRouter for OmikronPeerRouter {
             }
             Err(error) => return Err(RouteError::Delivery(error.to_string())),
         };
+        if !response.is_type(CommunicationType::Success) {
+            return Ok(RouteOutcome::Retryable {
+                reason: format!("relay hop returned {}", response.get_type()),
+            });
+        }
+        let response = reply.open(&frame, &response)?;
         RouteOutcome::from_relay_response(&frame, response)
     }
 }
@@ -65,7 +97,7 @@ mod tests {
         connection_handler::bind_relay_response_identity, federated_relay::FederatedRelay,
     };
     use iota_identity::IotaNodeId;
-    use iota_identity::{AuthorityId, PrincipalId};
+    use iota_identity::{AuthorityId, IdentityError, PrincipalId, ResolvedNodeIdentity};
     use mtp::codec::{DataType, DataValue};
     use mtp::crypto::Keyring;
     use std::sync::{Mutex, OnceLock};
@@ -73,6 +105,7 @@ mod tests {
     struct MockClient {
         response: CommunicationValue,
         frames: Mutex<Vec<Vec<u8>>>,
+        node: Arc<Keyring>,
     }
 
     #[async_trait]
@@ -88,19 +121,13 @@ mod tests {
         ) -> Result<CommunicationValue, OmikronError> {
             assert_eq!(timeout, Duration::from_secs(20));
             self.frames.lock().unwrap().push(frame.to_bytes().unwrap());
-            if !frame.is_type(CommunicationType::Relay)
-                && let Some(kind) = self
-                    .response
-                    .get_comm_type_enum()
-                    .filter(|kind| tau::is_protocol_error(*kind))
-            {
-                // Match the real client's typed protocol error boundary.
-                return Err(OmikronError::Rejected(
-                    kind,
-                    "destination rejected relay".into(),
-                ));
-            }
-            Ok(self.response.clone())
+            let (request, cipher) = sealed_relay::open(frame, &self.node).unwrap();
+            let response = if self.response.is_type(CommunicationType::Success) {
+                bind_relay_response_identity(&request, self.response.clone()).unwrap()
+            } else {
+                self.response.clone()
+            };
+            Ok(cipher.seal(frame, response).unwrap())
         }
 
         async fn reconnect(&self) -> Result<(), OmikronError> {
@@ -116,12 +143,46 @@ mod tests {
         }
     }
 
+    #[async_trait]
+    impl NodeIdentityResolver for MockClient {
+        async fn resolve_node(
+            &self,
+            node: &IotaNodeId,
+        ) -> Result<ResolvedNodeIdentity, IdentityError> {
+            let keys = self.node.public_key_bundle();
+            assert_eq!(IotaNodeId::from_public_keys(&keys).unwrap(), *node);
+            Ok(ResolvedNodeIdentity {
+                node: node.clone(),
+                public_keys: vec![keys],
+                descriptor_revision: 1,
+                valid_until: None,
+                direct_endpoints: vec![],
+                relay_hints: vec![],
+                last_successful_endpoint: None,
+                resolved_at: 1,
+            })
+        }
+    }
+
+    fn destination_key() -> &'static Arc<Keyring> {
+        static KEY: OnceLock<Arc<Keyring>> = OnceLock::new();
+        KEY.get_or_init(|| Arc::new(Keyring::generate()))
+    }
+
+    fn destination_node() -> IotaNodeId {
+        IotaNodeId::from_public_keys(&destination_key().public_key_bundle()).unwrap()
+    }
+
     fn router(response: CommunicationValue) -> (OmikronPeerRouter, Arc<MockClient>) {
         let client = Arc::new(MockClient {
             response,
             frames: Mutex::new(Vec::new()),
+            node: destination_key().clone(),
         });
-        let router = OmikronPeerRouter::new(client.clone());
+        let router = OmikronPeerRouter {
+            nodes: client.clone(),
+            client: client.clone(),
+        };
         (router, client)
     }
 
@@ -159,8 +220,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn matching_canonical_destination_forwards_original_frame_unchanged() {
-        let node = IotaNodeId::new(format!("iota:v1:{}", "01".repeat(32))).unwrap();
+    async fn matching_canonical_destination_seals_original_frame() {
+        let node = destination_node();
         let frame = relay_frame(&node);
         let original = frame.to_bytes().unwrap();
         let (router, client) = router(CommunicationValue::new(CommunicationType::ErrorNotFound));
@@ -172,7 +233,25 @@ mod tests {
                 .unwrap(),
             RouteOutcome::Retryable { .. }
         ));
-        assert_eq!(*client.frames.lock().unwrap(), vec![original]);
+        let frames = client.frames.lock().unwrap();
+        let sealed =
+            CommunicationValue::try_from_bytes_with(&frames[0], &mtp::codec::TypeMap::latest())
+                .unwrap();
+        assert_eq!(sealed.data_len(), 2);
+        assert!(
+            sealed
+                .get_data(DataType::SecurePayload)
+                .unwrap()
+                .as_encrypted()
+                .is_some()
+        );
+        assert!(
+            !frames[0]
+                .windows(b"original-message".len())
+                .any(|window| window == b"original-message")
+        );
+        let (opened, _) = sealed_relay::open(&sealed, &client.node).unwrap();
+        assert_eq!(opened.to_bytes().unwrap(), original);
     }
 
     #[tokio::test]
@@ -194,7 +273,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_omega_iota_is_rejected_before_forwarding() {
-        let node = IotaNodeId::new(format!("iota:v1:{}", "01".repeat(32))).unwrap();
+        let node = destination_node();
         let (router, client) = router(CommunicationValue::new(CommunicationType::ErrorInternal));
         let destination = RouteDestination::LegacyOmegaIota {
             omega: AuthorityId::new("omega:router.example").unwrap(),
@@ -212,7 +291,7 @@ mod tests {
 
     #[tokio::test]
     async fn error_internal_is_retryable() {
-        let node = IotaNodeId::new(format!("iota:v1:{}", "01".repeat(32))).unwrap();
+        let node = destination_node();
         let (router, client) = router(CommunicationValue::new(CommunicationType::ErrorInternal));
 
         assert!(matches!(
@@ -227,7 +306,7 @@ mod tests {
 
     #[tokio::test]
     async fn success_extracts_ack_identity() {
-        let node = IotaNodeId::new(format!("iota:v1:{}", "01".repeat(32))).unwrap();
+        let node = destination_node();
         let request = relay_frame(&node);
         let response = CommunicationValue::new(CommunicationType::Success)
             .add_typed_default(
@@ -239,9 +318,6 @@ mod tests {
                 DataValue::SignedNumber(1_700_000_123),
             )
             .add_typed_default(DataType::Status, DataValue::Str("accepted".into()));
-        let response =
-            bind_relay_response_identity(&request, response.with_id(request.id().unwrap()))
-                .unwrap();
         let (router, client) = router(response);
 
         assert_eq!(
