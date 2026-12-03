@@ -127,14 +127,7 @@ impl CommandRouter {
                         credential_status: credential_status(&user, profile.as_ref()),
                         user_id,
                         username: user.username,
-                        state: match user.state {
-                            user_manager::LocalUserState::Managed => {
-                                iota_ipc::LocalUserState::Managed
-                            }
-                            user_manager::LocalUserState::Released => {
-                                iota_ipc::LocalUserState::Released
-                            }
-                        },
+                        state: ipc_local_user_state(user.state),
                         data_present: user.data_present,
                         password_login_enrolled,
                         pending_operation: pending.get(&user_id).cloned(),
@@ -575,12 +568,7 @@ impl CommandRouter {
                 };
                 ResponseResult::Ok(ResponsePayload::UserReconciled(UserReconcileResult {
                     user_id,
-                    local_state: match residency.state {
-                        user_manager::LocalUserState::Managed => iota_ipc::LocalUserState::Managed,
-                        user_manager::LocalUserState::Released => {
-                            iota_ipc::LocalUserState::Released
-                        }
-                    },
+                    local_state: ipc_local_user_state(residency.state),
                     omega_iota_id: reconciliation.remote_iota_id,
                     action,
                 }))
@@ -636,12 +624,7 @@ impl CommandRouter {
                 ResponseResult::Ok(ResponsePayload::UserDiagnostics(UserDiagnostics {
                     user_id,
                     username: residency.username,
-                    local_state: match residency.state {
-                        user_manager::LocalUserState::Managed => iota_ipc::LocalUserState::Managed,
-                        user_manager::LocalUserState::Released => {
-                            iota_ipc::LocalUserState::Released
-                        }
-                    },
+                    local_state: ipc_local_user_state(residency.state),
                     data_present: residency.data_present,
                     credential_status,
 

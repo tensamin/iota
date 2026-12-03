@@ -98,6 +98,91 @@ impl PendingRelayDeliveryState {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct RelayQueueStateDiagnostics {
+    pub count: u64,
+    pub oldest_created_at_ms: Option<i64>,
+}
+
+#[derive(Debug)]
+pub struct RelayRetryReason {
+    pub code: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct RelayQueueDiagnostics {
+    pub ready: RelayQueueStateDiagnostics,
+    pub waiting_client: RelayQueueStateDiagnostics,
+    pub quarantined: RelayQueueStateDiagnostics,
+    pub retry_reasons: Vec<RelayRetryReason>,
+}
+
+pub fn diagnostics() -> Result<RelayQueueDiagnostics, StorageError> {
+    db::with_db(|connection| {
+        let tx = connection.unchecked_transaction()?;
+        let mut diagnostics = RelayQueueDiagnostics::default();
+        {
+            let mut statement = tx.prepare(
+                "SELECT delivery_state, COUNT(*), MIN(created_at)
+                 FROM pending_relays WHERE target_kind IN (0, 2) GROUP BY delivery_state",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let state = match PendingRelayDeliveryState::from_db(row.get(0)?)? {
+                    PendingRelayDeliveryState::Ready => &mut diagnostics.ready,
+                    PendingRelayDeliveryState::WaitingClient => &mut diagnostics.waiting_client,
+                    PendingRelayDeliveryState::Quarantined => &mut diagnostics.quarantined,
+                };
+                state.count = row.get::<_, i64>(1)? as u64;
+                state.oldest_created_at_ms = row.get(2)?;
+            }
+        }
+
+        // Stored errors can include remote text, so only fixed codes leave this query.
+        {
+            let mut statement = tx.prepare(
+                "SELECT CASE
+                    WHEN last_error IN (
+                        'client_delivery_failed', 'destination_rejected',
+                        'dispatch_attempts_exhausted', 'dispatch_generation_exhausted',
+                        'dispatch_malformed_pending', 'invalid_frame',
+                        'invalid_local_delivery', 'invalid_persisted_frame', 'invalid_type_map',
+                        'local_delivery_acknowledgement_failed', 'local_delivery_identity_unavailable',
+                        'missing_canonical_identity', 'noncanonical_frame',
+                        'pending_canonical_identity_mismatch', 'recipient_erased',
+                        'target_recipient_mismatch'
+                    ) THEN last_error
+                    WHEN last_error = 'destination timeout' THEN 'destination_timeout'
+                    WHEN last_error GLOB 'no route to Iota *' THEN 'no_route'
+                    WHEN last_error = 'destination reported a temporary relay failure'
+                        THEN 'destination_temporary_failure'
+                    WHEN last_error = 'destination returned an unrelated relay identity'
+                        THEN 'destination_identity_mismatch'
+                    WHEN last_error = 'relay rejection omitted its immutable acknowledgement fields'
+                        OR last_error GLOB 'relay response is not a permanent rejection: *'
+                        THEN 'unexpected_destination_response'
+                    ELSE 'other'
+                 END AS reason, COUNT(*) AS frequency
+                 FROM pending_relays
+                 WHERE target_kind IN (0, 2)
+                    AND delivery_state IN ('ready', 'quarantined') AND last_error IS NOT NULL
+                 GROUP BY reason ORDER BY frequency DESC, reason LIMIT 10",
+            )?;
+            diagnostics.retry_reasons = statement
+                .query_map([], |row| {
+                    Ok(RelayRetryReason {
+                        code: row.get(0)?,
+                        count: row.get::<_, i64>(1)? as u64,
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+        }
+        tx.commit()?;
+        Ok(diagnostics)
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayIdentity {
     pub signer: PrincipalHandle,

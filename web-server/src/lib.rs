@@ -4,6 +4,7 @@ use iota_identity::{LocalDescriptorPublisher, LocalUserId, LocalUserStore, Signe
 use iota_logger::log;
 use mtp::host::HostConfig;
 use mtp::webserver::{HttpRequest, HttpResponse, MTPWebServer, WebServerConfig};
+use rustls_pki_types::{CertificateDer, pem::PemObject};
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -140,6 +141,23 @@ impl Drop for UserSessionGuard {
 pub struct WebServerHandle {
     cancellation: CancellationToken,
     join: Mutex<(Option<JoinHandle<ShutdownReport>>, Option<ShutdownReport>)>,
+    public_tls: Option<LoadedPublicTls>,
+}
+
+struct LoadedPublicTls {
+    certificate_path: PathBuf,
+    chain: Option<Vec<CertificateDer<'static>>>,
+    expires_at: Option<i64>,
+}
+
+pub struct PublicTlsStatus {
+    pub loaded_expires_at: Option<i64>,
+    pub restart_required: Option<bool>,
+}
+
+fn leaf_expiry(certificate: &CertificateDer<'_>) -> Option<i64> {
+    let (_, parsed) = x509_parser::parse_x509_certificate(certificate.as_ref()).ok()?;
+    Some(parsed.validity().not_after.timestamp())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +168,29 @@ pub enum ShutdownReport {
 }
 
 impl WebServerHandle {
+    pub async fn public_tls_status(&self) -> Option<PublicTlsStatus> {
+        let tls = self.public_tls.as_ref()?;
+        if self.cancellation.is_cancelled() {
+            return None;
+        }
+
+        let restart_required = async {
+            let loaded = tls.chain.as_ref()?;
+            let certificate = tokio::fs::read(&tls.certificate_path).await.ok()?;
+            let on_disk = CertificateDer::pem_slice_iter(&certificate)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            leaf_expiry(on_disk.first()?)?;
+            Some(loaded != &on_disk)
+        }
+        .await;
+
+        Some(PublicTlsStatus {
+            loaded_expires_at: tls.expires_at,
+            restart_required,
+        })
+    }
+
     pub async fn shutdown(&self) -> ShutdownReport {
         self.cancellation.cancel();
         self.join().await
@@ -258,6 +299,20 @@ pub async fn start(
     let key = tokio::fs::read(&tls.key)
         .await
         .map_err(|e| WebServerError::Io(e.to_string()))?;
+    let public_tls = (config.mode == WebMode::Network).then(|| {
+        let chain = CertificateDer::pem_slice_iter(&certificate)
+            .collect::<Result<Vec<_>, _>>()
+            .ok();
+        let expires_at = chain
+            .as_ref()
+            .and_then(|chain| chain.first())
+            .and_then(leaf_expiry);
+        LoadedPublicTls {
+            certificate_path: tls.certificate,
+            chain,
+            expires_at,
+        }
+    });
     let node_keyring = config.node_identity.keyring();
     let node_keyring = node_keyring
         .try_to_bytes()
@@ -624,5 +679,6 @@ pub async fn start(
     Ok(Some(Arc::new(WebServerHandle {
         cancellation,
         join: Mutex::new((Some(join), None)),
+        public_tls,
     })))
 }

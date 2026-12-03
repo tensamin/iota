@@ -1,6 +1,7 @@
 use crate::TaskRegistry;
 use iota_ipc::StateSnapshot;
 use iota_state::DaemonState;
+use iota_storage::util::db::StartupStorageStatus;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -72,6 +73,8 @@ pub struct DaemonRuntime {
     lifecycle_rx: watch::Receiver<iota_ipc::LifecyclePhase>,
     startup_step_rx: watch::Receiver<Option<String>>,
     components_rx: watch::Receiver<BTreeMap<iota_ipc::ComponentId, iota_ipc::ComponentHealth>>,
+    startup_storage: watch::Sender<StartupStorageStatus>,
+    web_server: watch::Sender<Option<Arc<web_server::WebServerHandle>>>,
     pub tasks: TaskRegistry,
 }
 
@@ -92,6 +95,8 @@ impl Clone for DaemonRuntime {
             lifecycle_rx: self.lifecycle_rx.clone(),
             startup_step_rx: self.startup_step_rx.clone(),
             components_rx: self.components_rx.clone(),
+            startup_storage: self.startup_storage.clone(),
+            web_server: self.web_server.clone(),
             tasks: self.tasks.clone(),
         }
     }
@@ -126,8 +131,27 @@ impl DaemonRuntime {
             lifecycle_rx,
             startup_step_rx,
             components_rx,
+            startup_storage: watch::Sender::new(StartupStorageStatus::default()),
+            web_server: watch::Sender::new(None),
             tasks: TaskRegistry::default(),
         }
+    }
+
+    pub fn set_startup_storage_status(&self, status: StartupStorageStatus) {
+        self.startup_storage.send_replace(status);
+    }
+
+    pub fn startup_storage_status(&self) -> StartupStorageStatus {
+        *self.startup_storage.borrow()
+    }
+
+    pub fn set_web_server(&self, handle: Arc<web_server::WebServerHandle>) {
+        self.web_server.send_replace(Some(handle));
+    }
+
+    pub async fn public_tls_status(&self) -> Option<web_server::PublicTlsStatus> {
+        let handle = self.web_server.borrow().clone()?;
+        handle.public_tls_status().await
     }
 
     pub fn shutdown(&self, reason: ShutdownReason) {

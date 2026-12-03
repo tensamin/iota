@@ -425,10 +425,11 @@ fn parse_allowed_ips(values: Vec<String>, remote_bound: bool) -> Result<Vec<IpNe
 
 async fn hash_password(password: Option<String>) -> Result<String, ApiError> {
     let password = password
-        .filter(|password| password.len() <= 1024 && password.chars().count() >= 12)
-        .ok_or_else(|| {
-            invalid("Use a password of at least 12 characters and at most 1024 bytes.")
-        })?;
+        .filter(|password| !password.is_empty())
+        .ok_or_else(|| invalid("Enter a password."))?;
+    if password.len() > 1024 {
+        return Err(invalid("Use a password of at most 1024 bytes."));
+    }
 
     web::block(move || {
         let salt = SaltString::encode_b64(&random_bytes::<16>()).expect("valid salt length");

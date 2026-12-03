@@ -1,4 +1,5 @@
 use iota_ipc::{DeploymentMode, SupervisorKind};
+pub use iota_updater::{InstallationManagement, InstallationStatus, installation_status};
 
 pub struct DeploymentContext {
     pub mode: DeploymentMode,

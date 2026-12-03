@@ -1857,6 +1857,7 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid",
+ "web-server",
 ]
 
 [[package]]
@@ -4342,10 +4343,12 @@ dependencies = [
  "iota-identity",
  "iota-logger",
  "mtp",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",
  "tokio-util",
+ "x509-parser",
 ]
 
 [[package]]

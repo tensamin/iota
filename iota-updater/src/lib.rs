@@ -13,6 +13,7 @@ use update_state::{
     record_failed_sequence, save_update_state,
 };
 mod release;
+mod status;
 use release::{
     configured_release, current_channel_version, current_version, download_to_temporary_file,
     read_installed_manifest, select_host_artifacts, validate_manifest_compatibility,
@@ -20,6 +21,7 @@ use release::{
 };
 #[cfg(test)]
 use release::{configured_release_from_locations, required_host_artifacts};
+pub use status::{InstallationManagement, InstallationStatus, installation_status};
 pub mod config;
 pub mod manifest;
 pub mod transaction;
@@ -216,6 +218,7 @@ async fn apply_update_with_observer(
         &policy.activation,
     )
     .await?;
+    status::refresh_activation_history(&paths.update_status_file(), &state);
     let Some(release) = configured_release().await? else {
         return Ok(false);
     };

@@ -162,10 +162,10 @@ const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
 export function since(timestamp) {
   if (!Number.isFinite(timestamp)) return "";
   const seconds = Math.round((timestamp - Date.now()) / 1000);
-  if (seconds > -60) return relative.format(seconds, "second");
-  if (seconds > -3_600)
-    return relative.format(Math.round(seconds / 60), "minute");
-  if (seconds > -86_400)
+  const size = Math.abs(seconds);
+  if (size < 60) return relative.format(seconds, "second");
+  if (size < 3_600) return relative.format(Math.round(seconds / 60), "minute");
+  if (size < 86_400)
     return relative.format(Math.round(seconds / 3_600), "hour");
   return relative.format(Math.round(seconds / 86_400), "day");
 }
@@ -179,3 +179,28 @@ export const dateTime = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
   timeStyle: "short",
 });
+
+const byteFormats = [
+  "byte",
+  "kilobyte",
+  "megabyte",
+  "gigabyte",
+  "terabyte",
+].map(
+  (unit, power) =>
+    new Intl.NumberFormat(undefined, {
+      style: "unit",
+      unit,
+      unitDisplay: "short",
+      maximumFractionDigits: power ? 1 : 0,
+    }),
+);
+
+export function bytes(value) {
+  if (!Number.isFinite(value)) return "Unknown";
+  const power = Math.min(
+    byteFormats.length - 1,
+    Math.floor(Math.log10(Math.max(1, value)) / 3),
+  );
+  return byteFormats[power].format(value / 1000 ** power);
+}

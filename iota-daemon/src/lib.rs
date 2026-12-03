@@ -138,16 +138,19 @@ async fn run_daemon(paths: iota_paths::IotaPaths) -> ExitCode {
     log_broadcaster::spawn(log_buffer.clone());
 
     runtime.set_startup_phase(StartupPhase::LoadingUsers);
-    let storage_error = match iota_storage::util::db::verify_and_backup_database()
-        .and_then(|()| iota_storage::util::db::initialize_database())
-    {
-        Ok(()) => tokio::task::spawn_blocking(user_manager::load_users_sync)
-            .await
-            .map_err(|error| format!("user storage task failed: {error}"))
-            .and_then(|result| result.map_err(|error| error.to_string()))
-            .err(),
-        Err(error) => Some(error.to_string()),
-    };
+    let mut startup_storage = iota_storage::util::db::StartupStorageStatus::default();
+    let verification =
+        iota_storage::util::db::verify_and_backup_database_with_status(&mut startup_storage);
+    runtime.set_startup_storage_status(startup_storage);
+    let storage_error =
+        match verification.and_then(|()| iota_storage::util::db::initialize_database()) {
+            Ok(()) => tokio::task::spawn_blocking(user_manager::load_users_sync)
+                .await
+                .map_err(|error| format!("user storage task failed: {error}"))
+                .and_then(|result| result.map_err(|error| error.to_string()))
+                .err(),
+            Err(error) => Some(error.to_string()),
+        };
     if let Some(error) = storage_error {
         runtime.set_component_failed(
             iota_ipc::ComponentId::Storage,
@@ -787,6 +790,7 @@ async fn run_daemon(paths: iota_paths::IotaPaths) -> ExitCode {
             runtime.set_component_healthy(iota_ipc::ComponentId::Web, Some("disabled".into()))
         }
         Ok(Some(handle)) => {
+            runtime.set_web_server(handle.clone());
             web_handle = Some(handle.clone());
             runtime.set_component_healthy(iota_ipc::ComponentId::Web, None);
             runtime

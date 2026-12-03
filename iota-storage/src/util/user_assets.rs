@@ -1,9 +1,9 @@
 use crate::storage_error::StorageError;
 use crate::util::{config_util::CONFIG, db, sync};
 use rand::RngCore;
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -52,9 +52,13 @@ pub struct UploadStatus {
 }
 
 fn asset_dir() -> Result<PathBuf, StorageError> {
-    let path = iota_util::file_util::storage_directory().join("assets");
+    let path = asset_path();
     fs::create_dir_all(&path)?;
     Ok(path)
+}
+
+fn asset_path() -> PathBuf {
+    iota_util::file_util::storage_directory().join("assets")
 }
 
 fn random_file_name() -> String {
@@ -117,6 +121,16 @@ fn load_upload(
             upload_from_row,
         ).optional()?)
     })
+}
+
+fn quota_override(connection: &Connection, user_id: i64) -> Result<Option<i64>, StorageError> {
+    Ok(connection
+        .query_row(
+            "SELECT max_bytes FROM user_asset_quotas WHERE user_id = ?1",
+            [user_id],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 fn reconcile_offset(
@@ -229,7 +243,7 @@ pub fn start(
             .checked_add(reserved)
             .and_then(|value| value.checked_add(size))
             .ok_or_else(|| StorageError::Other("asset quota accounting overflow".into()))?;
-        if proposed > limits.max_user_asset_bytes {
+        if proposed > quota_override(tx, user_id)?.unwrap_or(limits.max_user_asset_bytes) {
             return Err(StorageError::AssetResourceLimit("max_user_asset_bytes"));
         }
         tx.execute(
@@ -434,18 +448,115 @@ pub fn abort(user_id: i64, upload_id: &str) -> Result<bool, StorageError> {
 
 pub const ASSET_PAGE_SIZE: i64 = 128;
 
+pub struct AccountAssetUsage {
+    pub used_bytes: u64,
+    pub quota_override: Option<i64>,
+}
+
+pub fn account_usage(
+    connection: &Connection,
+) -> Result<HashMap<i64, AccountAssetUsage>, StorageError> {
+    let mut statement = connection.prepare(
+        "SELECT r.user_id, COALESCE(SUM(a.size), 0), q.max_bytes
+         FROM user_residency r
+         LEFT JOIN user_assets a ON a.user_id = r.user_id AND a.deleted = 0
+         LEFT JOIN user_asset_quotas q ON q.user_id = r.user_id
+         GROUP BY r.user_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get(0)?,
+            AccountAssetUsage {
+                used_bytes: row.get::<_, i64>(1)?.max(0) as u64,
+                quota_override: row.get(2)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub fn set_account_quota(user_id: i64, max_bytes: Option<i64>) -> Result<bool, StorageError> {
+    if max_bytes.is_some_and(|bytes| bytes <= 0) {
+        return Err(StorageError::Other("asset quota must be positive".into()));
+    }
+    let _io = lock_io()?;
+    db::with_immediate_transaction(|tx| {
+        let managed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM user_residency WHERE user_id = ?1 AND lifecycle_state = 'managed')",
+            [user_id],
+            |row| row.get(0),
+        )?;
+        if !managed {
+            return Ok(false);
+        }
+
+        if let Some(max_bytes) = max_bytes {
+            tx.execute(
+                "INSERT INTO user_asset_quotas (user_id, max_bytes) VALUES (?1, ?2)
+                 ON CONFLICT (user_id) DO UPDATE SET max_bytes = excluded.max_bytes",
+                params![user_id, max_bytes],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM user_asset_quotas WHERE user_id = ?1",
+                [user_id],
+            )?;
+        }
+        Ok(true)
+    })
+}
+
+#[derive(Debug)]
+pub struct AssetStorageDiagnostics {
+    pub filesystem_available_bytes: u64,
+    pub filesystem_reserve_bytes: u64,
+    pub asset_bytes: u64,
+}
+
+pub fn storage_diagnostics() -> Result<AssetStorageDiagnostics, StorageError> {
+    let path = asset_path();
+    let (filesystem_available_bytes, asset_bytes) = match fs::read_dir(&path) {
+        Ok(entries) => {
+            let mut bytes = 0u64;
+            for entry in entries {
+                match entry?.metadata() {
+                    Ok(metadata) if metadata.is_file() => {
+                        bytes = bytes.saturating_add(metadata.len());
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            (fs2::available_space(path)?, bytes)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+            fs2::available_space(iota_util::file_util::storage_directory())?,
+            0,
+        ),
+        Err(error) => return Err(error.into()),
+    };
+
+    Ok(AssetStorageDiagnostics {
+        filesystem_available_bytes,
+        filesystem_reserve_bytes: CONFIG.load().storage_limits.min_free_asset_storage_bytes,
+        asset_bytes,
+    })
+}
+
 pub fn upload_capacity(user_id: i64) -> Result<(u64, u64), StorageError> {
     let _io = lock_io()?;
     cleanup_if_due()?;
     let limits = &CONFIG.load().storage_limits;
-    let (used, reserved, outstanding): (i64, i64, i64) = db::with_db(|conn| {
-        Ok(conn.query_row(
+    let (used, reserved, outstanding, quota_limit) = db::with_db(|conn| {
+        let (used, reserved, outstanding): (i64, i64, i64) = conn.query_row(
             "SELECT (SELECT COALESCE(SUM(size),0) FROM user_assets WHERE user_id=?1 AND deleted=0), COALESCE(SUM(size),0), (SELECT COALESCE(SUM(size-received),0) FROM user_asset_uploads WHERE state='uploading') FROM user_asset_uploads WHERE user_id=?1 AND state='uploading'",
             [user_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?)
+        )?;
+        let quota_limit = quota_override(conn, user_id)?.unwrap_or(limits.max_user_asset_bytes);
+        Ok((used, reserved, outstanding, quota_limit))
     })?;
-    let quota = limits
-        .max_user_asset_bytes
+    let quota = quota_limit
         .saturating_sub(used)
         .saturating_sub(reserved)
         .max(0) as u64;

@@ -725,6 +725,16 @@ CREATE TABLE IF NOT EXISTS users (
                     display_name TEXT
                 );
 
+CREATE TABLE IF NOT EXISTS user_asset_quotas (
+    user_id INTEGER PRIMARY KEY,
+    max_bytes INTEGER NOT NULL CHECK (max_bytes > 0)
+);
+
+CREATE TRIGGER IF NOT EXISTS user_asset_quota_remove AFTER DELETE ON user_residency
+BEGIN
+    DELETE FROM user_asset_quotas WHERE user_id = OLD.user_id;
+END;
+
 CREATE INDEX IF NOT EXISTS account_sync_pages_expiry ON account_sync_pages(expires_at);
 
 CREATE INDEX IF NOT EXISTS call_envelopes_expiry ON call_envelopes (expires_at);

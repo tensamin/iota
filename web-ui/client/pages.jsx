@@ -17,6 +17,8 @@ import {
   HealthLabel,
   Notice,
   Spinner,
+  bytes,
+  dateTime,
   isoTime,
   since,
 } from "./common.jsx";
@@ -116,6 +118,238 @@ function Metric({ label, samples, unit, ceiling }) {
         <p className="metric-range">Waiting for samples</p>
       )}
     </div>
+  );
+}
+
+function Ago({ at, none = "Never" }) {
+  if (!Number.isFinite(at)) return none;
+  return (
+    <time dateTime={isoTime(at)} title={dateTime.format(at)}>
+      {since(at)}
+    </time>
+  );
+}
+
+function Fact({ label, children }) {
+  return (
+    <div>
+      <dt>{label}</dt>
+      <dd>{children}</dd>
+    </div>
+  );
+}
+
+function Backlog({ state }) {
+  if (!state?.count) return "None";
+  return (
+    <>
+      {state.count}, oldest queued{" "}
+      <Ago at={state.oldest_at_ms} none="at an unknown time" />
+    </>
+  );
+}
+
+function Certificate({ tls }) {
+  if (!tls) return "No active public TLS listener";
+  if (!Number.isFinite(tls.expires_at_ms)) return "Unknown";
+  const left = tls.expires_at_ms - Date.now();
+  const text = `${left > 0 ? "Expires" : "Expired"} ${since(tls.expires_at_ms)}`;
+  if (left <= 0) return <HealthLabel status="failed">{text}</HealthLabel>;
+  if (left < 14 * 86_400_000)
+    return <HealthLabel status="degraded">{text}</HealthLabel>;
+  return (
+    <time
+      dateTime={isoTime(tls.expires_at_ms)}
+      title={dateTime.format(tls.expires_at_ms)}
+    >
+      {text}
+    </time>
+  );
+}
+
+function Step({ state, at }) {
+  if (state === "complete") return <Ago at={at} />;
+  const text = (
+    <>
+      {displayName(state)}
+      {Number.isFinite(at) && (
+        <>
+          , last succeeded <Ago at={at} />
+        </>
+      )}
+    </>
+  );
+  return state === "failed" ? (
+    <HealthLabel status="failed">{text}</HealthLabel>
+  ) : (
+    text
+  );
+}
+
+const managers = {
+  nixos: "Managed by Nix",
+  external: "Managed outside Iota",
+};
+
+function Operations() {
+  const operations = useResource("operations", 10_000);
+  const value = operations.value;
+  const notice = operations.error && (
+    <Notice
+      error={operations.error}
+      action={
+        <Button variant="outline" size="sm" onClick={operations.reload}>
+          Retry
+        </Button>
+      }
+    />
+  );
+
+  if (!value)
+    return (
+      notice || (
+        <p className="quiet">
+          <Spinner /> Loading delivery, disk and maintenance details…
+        </p>
+      )
+    );
+
+  const { delivery, storage, tls, maintenance } = value;
+  const updates = maintenance.updates;
+  const installer = updates.management === "installer";
+
+  return (
+    <>
+      {notice}
+
+      <section className="delivery-panel">
+        <h2>Delivery</h2>
+        {delivery ? (
+          <>
+            <dl className="facts">
+              <Fact label="Ready to send">
+                <Backlog state={delivery.ready} />
+              </Fact>
+              <Fact label="Waiting for client">
+                <Backlog state={delivery.waiting_client} />
+              </Fact>
+              <Fact label="Quarantined">
+                {delivery.quarantined?.count ? (
+                  <HealthLabel status="degraded">
+                    <Backlog state={delivery.quarantined} />
+                  </HealthLabel>
+                ) : (
+                  "None"
+                )}
+              </Fact>
+            </dl>
+            {delivery.retry_reasons.length > 0 && (
+              <>
+                <h3>Common retry reasons</h3>
+                <dl className="facts facts--compact">
+                  {delivery.retry_reasons.map(({ reason, count }) => (
+                    <Fact key={reason} label={displayName(reason)}>
+                      {count}
+                    </Fact>
+                  ))}
+                </dl>
+              </>
+            )}
+          </>
+        ) : (
+          <p className="quiet">The delivery backlog is unavailable.</p>
+        )}
+      </section>
+
+      <section className="disk-panel">
+        <h2>Disk</h2>
+        {storage ? (
+          <dl className="facts">
+            <Fact label="Free space">
+              {storage.available_bytes <= storage.reserved_bytes ? (
+                <HealthLabel status="degraded">
+                  {bytes(storage.available_bytes)}, at or below the upload
+                  reserve
+                </HealthLabel>
+              ) : (
+                bytes(storage.available_bytes)
+              )}
+            </Fact>
+            <Fact label="Upload reserve">{bytes(storage.reserved_bytes)}</Fact>
+            <Fact label="Database">{bytes(storage.database_bytes)}</Fact>
+            <Fact label="Assets">{bytes(storage.asset_bytes)}</Fact>
+          </dl>
+        ) : (
+          <p className="quiet">Disk usage is unavailable.</p>
+        )}
+      </section>
+
+      <section className="upkeep-panel">
+        <h2>Maintenance</h2>
+        <dl className="facts facts--strip">
+          <Fact label="Listener certificate">
+            <Certificate tls={tls} />
+          </Fact>
+          {tls && tls.restart_required !== false && (
+            <Fact label="Renewed certificate">
+              {tls.restart_required ? (
+                <HealthLabel status="degraded">
+                  Restart Iota to load it
+                </HealthLabel>
+              ) : (
+                "Cannot check"
+              )}
+            </Fact>
+          )}
+          <Fact label="Startup integrity check">
+            <Step
+              state={maintenance.integrity_state}
+              at={maintenance.integrity_checked_at_ms}
+            />
+          </Fact>
+          <Fact label="Snapshot">
+            <Step
+              state={maintenance.snapshot_state}
+              at={maintenance.snapshot_at_ms}
+            />
+          </Fact>
+          <Fact label="Updates">
+            {installer
+              ? `Installer, ${displayName(updates.channel)} channel`
+              : (managers[updates.management] ??
+                displayName(updates.management))}
+          </Fact>
+          {installer && (
+            <Fact label="Active release">
+              <span className="mono">
+                {updates.active_version ?? "Unknown"}
+              </span>
+            </Fact>
+          )}
+          {updates.pending_version && (
+            <Fact label="Pending release">
+              <span className="mono">{updates.pending_version}</span>
+            </Fact>
+          )}
+          {installer && (
+            <Fact label="Last failed activation">
+              {!updates.activation_history_available ? (
+                "Unavailable"
+              ) : updates.last_failed_sequence == null ? (
+                "None"
+              ) : (
+                <HealthLabel status="degraded">
+                  Release sequence {updates.last_failed_sequence}
+                </HealthLabel>
+              )}
+            </Fact>
+          )}
+        </dl>
+        <a href="https://docs.tensamin.net/hosting/backups-and-moving-hosts/">
+          Backup and recovery guide
+        </a>
+      </section>
+    </>
   );
 }
 
@@ -219,6 +453,8 @@ export function Overview({ status }) {
           <Metric label="Relay latency" samples={status.ping} unit="ms" />
         )}
       </section>
+
+      <Operations />
     </div>
   );
 }

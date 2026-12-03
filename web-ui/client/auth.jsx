@@ -115,11 +115,7 @@ export function Login({ method, message, onSignedIn, onConflict }) {
 }
 
 const methods = [
-  [
-    "password",
-    "Password",
-    "Sign in with a password of at least 12 characters.",
-  ],
+  ["password", "Password", "Sign in with a password."],
   [
     "server_token",
     "Token",
@@ -151,11 +147,9 @@ export function Setup({ message, onDone, onConflict }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState(null);
   const passwordProblem =
-    [...password].length < 12
-      ? "Use at least 12 characters."
-      : new TextEncoder().encode(password).length > 1024
-        ? "Use a shorter password. The limit is 1024 bytes."
-        : null;
+    new TextEncoder().encode(password).length > 1024
+      ? "Use a shorter password. The limit is 1024 bytes."
+      : null;
   const passwordError = checked ? passwordProblem : null;
   const mismatch = checked && confirmation !== password;
 
@@ -249,10 +243,9 @@ export function Setup({ message, onDone, onConflict }) {
               id="new-password"
               name="password"
               label="Password"
-              hint={passwordError ?? "At least 12 characters."}
+              hint={passwordError}
               type="password"
               autoComplete="new-password"
-              minLength={12}
               value={password}
               onChange={(event) => setPassword(event.target.value)}
               data-error={passwordError ? true : undefined}

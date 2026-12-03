@@ -31,8 +31,32 @@ pub struct PeerContext {
     pub role: IpcRole,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub struct UserAssignment {
+    pub local_state: iota_ipc::LocalUserState,
+    pub state: AssignmentState,
+    pub iota_id: Option<String>,
+    pub checked_at_ms: Option<i64>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssignmentState {
+    ThisIota,
+    AnotherIota,
+    Unassigned,
+    Unavailable,
+}
+
 const MAX_LOG_ENTRIES_PER_RESPONSE: usize = 512;
 const MAX_LOG_RESPONSE_BYTES: usize = 1024 * 1024;
+
+fn ipc_local_user_state(state: user_manager::LocalUserState) -> iota_ipc::LocalUserState {
+    match state {
+        user_manager::LocalUserState::Managed => iota_ipc::LocalUserState::Managed,
+        user_manager::LocalUserState::Released => iota_ipc::LocalUserState::Released,
+    }
+}
 
 fn credential_status(
     residency: &user_manager::UserResidency,
@@ -172,6 +196,57 @@ impl CommandRouter {
 
     pub fn has_omega_accounts(&self) -> bool {
         self.services.centralized.is_some()
+    }
+
+    pub async fn user_assignment(&self, user_id: i64) -> Result<UserAssignment, IpcErrorCode> {
+        if !self.services.active {
+            return Err(IpcErrorCode::NotReady);
+        }
+        let residency = user_manager::get_residency_by_id(user_id)
+            .map_err(|_| IpcErrorCode::StorageFailure)?
+            .ok_or(IpcErrorCode::NotFound)?;
+        let unavailable = UserAssignment {
+            local_state: ipc_local_user_state(residency.state),
+            state: AssignmentState::Unavailable,
+            iota_id: None,
+            checked_at_ms: None,
+        };
+        let Some(centralized) = &self.services.centralized else {
+            return Ok(unavailable);
+        };
+        let Ok(assignment) = omikron_connector::user_ops::get_verified_remote_user_assignment(
+            centralized.omikron.as_ref(),
+            user_id,
+        )
+        .await
+        else {
+            return Ok(unavailable);
+        };
+
+        let state = match assignment {
+            Some(remote) => {
+                let Some(local) = config_util::CONFIG
+                    .load()
+                    .iota_id
+                    .and_then(|id| i64::try_from(id).ok())
+                    .filter(|id| *id > 0)
+                else {
+                    return Ok(unavailable);
+                };
+                if remote == local {
+                    AssignmentState::ThisIota
+                } else {
+                    AssignmentState::AnotherIota
+                }
+            }
+            None => AssignmentState::Unassigned,
+        };
+        Ok(UserAssignment {
+            state,
+            iota_id: assignment.map(|id| id.to_string()),
+            checked_at_ms: Some(now_millis()),
+            ..unavailable
+        })
     }
 
     pub async fn route_web(&self, request_id: u64, request: LocalRequest) -> ResponseResult {

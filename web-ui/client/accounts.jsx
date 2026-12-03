@@ -18,6 +18,7 @@ import {
   Modal,
   Notice,
   Spinner,
+  bytes,
   dateTime,
 } from "./common.jsx";
 
@@ -112,6 +113,12 @@ function userActions(user, omegaAccounts) {
           label: "Run",
         },
         omegaAccounts && {
+          id: "assignment",
+          title: "Check Omega assignment",
+          text: "Ask Omega which Iota this user is assigned to. Nothing changes.",
+          label: "Check",
+        },
+        omegaAccounts && {
           id: "reconcile",
           title: "Reconcile with Omega",
           text: "Compare local residency with the Omega assignment. Releases the user locally if Omega moved them.",
@@ -183,11 +190,20 @@ function userActions(user, omegaAccounts) {
     .filter(({ items }) => items.length > 0);
 }
 
+const assignments = {
+  this_iota: "This Iota",
+  another_iota: "Another Iota",
+  unassigned: "No Iota",
+  unavailable: "Unavailable",
+};
+
 function ManageUser({
   user,
+  defaultAssetLimit,
   omegaAccounts,
   onClose,
   onReload,
+  onQuotaChanged,
   onRemoved,
   onBusy,
 }) {
@@ -195,6 +211,7 @@ function ManageUser({
   const [pending, setPending] = useState(null);
   const [error, setError] = useState(null);
   const [result, setResult] = useState(null);
+  const [editingQuota, setEditingQuota] = useState(false);
   const output = useRef();
   const groups = userActions(user, omegaAccounts);
 
@@ -202,19 +219,47 @@ function ManageUser({
     if (result) output.current.focus();
   }, [result]);
 
+  async function saveQuota(limit) {
+    setPending("asset-quota");
+    onBusy(true);
+    setError(null);
+    setResult(null);
+    try {
+      const quota = await api(`users/${user.user_id}/asset-quota`, {
+        method: limit === null ? "DELETE" : "PUT",
+        body: limit === null ? undefined : { limit_bytes: limit },
+      });
+      setEditingQuota(false);
+      setResult({
+        message:
+          limit === null ? "Node default restored." : "Asset quota saved.",
+      });
+      onQuotaChanged(quota);
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      setPending(null);
+      onBusy(false);
+    }
+  }
+
   async function run(action) {
     setPending(action.id);
     onBusy(true);
     setError(null);
     setResult(null);
     try {
-      const read = action.id === "diagnostics" || action.id === "credential";
+      const read = ["diagnostics", "credential", "assignment"].includes(
+        action.id,
+      );
       const response = await api(`users/${user.user_id}/${action.id}`, {
         method: read ? "GET" : "POST",
       });
       setConfirm(null);
       if (action.id === "diagnostics") {
         setResult({ diagnostics: response });
+      } else if (action.id === "assignment") {
+        setResult({ assignment: response });
       } else if (action.id === "credential") {
         setResult({ credential: response.credential });
       } else if (action.id === "forget" || action.id === "delete") {
@@ -281,6 +326,10 @@ function ManageUser({
             <dt>Hosted data</dt>
             <dd>{user.data_present ? "Present" : "None"}</dd>
           </div>
+          <div>
+            <dt>Asset storage</dt>
+            <dd>{assetUsage(user)}</dd>
+          </div>
           {user.pending_operation && (
             <div>
               <dt>In progress</dt>
@@ -292,6 +341,95 @@ function ManageUser({
           )}
         </dl>
 
+        {user.state === "managed" && (
+          <section className="action-group">
+            <h2>Asset quota</h2>
+            {user.asset_limit_bytes != null && (
+              <p className="quiet">
+                {user.asset_quota_override
+                  ? "Account override"
+                  : "Node default"}
+              </p>
+            )}
+            {user.asset_limit_bytes == null ? (
+              <Notice
+                action={
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={onReload}
+                  >
+                    Retry
+                  </Button>
+                }
+              >
+                Asset quota is unavailable.
+              </Notice>
+            ) : editingQuota ? (
+              <form
+                className="modal-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  saveQuota(
+                    new FormData(event.currentTarget).get("limit_bytes"),
+                  );
+                }}
+              >
+                <Field
+                  id="asset-quota"
+                  name="limit_bytes"
+                  label="Asset quota in bytes"
+                  hint={`Node default is ${bytes(Number(defaultAssetLimit))}. Existing files and reserved uploads are kept.`}
+                  inputMode="numeric"
+                  pattern="[1-9][0-9]{0,18}"
+                  defaultValue={user.asset_limit_bytes}
+                  required
+                  disabled={Boolean(pending)}
+                />
+                <div className="actions">
+                  <Button type="submit" size="sm" disabled={Boolean(pending)}>
+                    Save quota
+                  </Button>
+                  {user.asset_quota_override && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={Boolean(pending)}
+                      onClick={() => saveQuota(null)}
+                    >
+                      Use node default
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={Boolean(pending)}
+                    onClick={() => {
+                      setEditingQuota(false);
+                      setError(null);
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              </form>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={Boolean(pending)}
+                onClick={() => setEditingQuota(true)}
+              >
+                Edit quota
+              </Button>
+            )}
+          </section>
+        )}
+
         {!confirm && error && <Notice error={error} />}
         <div ref={output} tabIndex={-1}>
           {result?.message && <Done>{result.message}</Done>}
@@ -300,6 +438,35 @@ function ManageUser({
               credential={result.credential}
               filename={`${user.username}.tu`}
             />
+          )}
+          {result?.assignment && (
+            <section className="diagnostics">
+              <h2>Omega assignment</h2>
+              <dl className="facts facts--compact">
+                <div>
+                  <dt>Assigned to</dt>
+                  <dd>
+                    {assignments[result.assignment.state] ??
+                      displayName(result.assignment.state)}
+                    {result.assignment.iota_id && (
+                      <span className="mono"> {result.assignment.iota_id}</span>
+                    )}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Local residency</dt>
+                  <dd>{displayName(result.assignment.local_state)}</dd>
+                </div>
+                <div>
+                  <dt>Checked</dt>
+                  <dd>
+                    {result.assignment.checked_at_ms == null
+                      ? "Not checked"
+                      : dateTime.format(result.assignment.checked_at_ms)}
+                  </dd>
+                </div>
+              </dl>
+            </section>
           )}
           {result?.diagnostics && (
             <section
@@ -385,6 +552,11 @@ function ManageUser({
       />
     </>
   );
+}
+
+function assetUsage(user) {
+  if (user.asset_limit_bytes == null) return bytes(user.asset_bytes);
+  return `${bytes(user.asset_bytes)} / ${bytes(Number(user.asset_limit_bytes))}`;
 }
 
 function CreateUser({ onCreated, onClose, onBusy }) {
@@ -614,6 +786,7 @@ function LocalUsers({ omegaAccounts }) {
                 <TableHead role="columnheader">Credential</TableHead>
                 <TableHead role="columnheader">Password login</TableHead>
                 <TableHead role="columnheader">Hosted data</TableHead>
+                <TableHead>Assets</TableHead>
                 <TableHead role="columnheader">
                   <span className="sr-only">Actions</span>
                 </TableHead>
@@ -649,6 +822,7 @@ function LocalUsers({ omegaAccounts }) {
                   <TableCell role="cell" data-label="Hosted data">
                     {user.data_present ? "Present" : "None"}
                   </TableCell>
+                  <TableCell data-label="Assets">{assetUsage(user)}</TableCell>
                   <TableCell role="cell" className="cell-action">
                     <Button
                       variant="ghost"
@@ -720,9 +894,20 @@ function LocalUsers({ omegaAccounts }) {
           <ManageUser
             key={selected.user_id}
             user={selected}
+            defaultAssetLimit={users.value.default_asset_limit_bytes}
             omegaAccounts={omegaAccounts}
             onClose={() => setSelectedId(null)}
             onReload={users.reload}
+            onQuotaChanged={(quota) =>
+              users.reload((current) => ({
+                ...current,
+                users: current.users.map((user) =>
+                  user.user_id === selected.user_id
+                    ? { ...user, ...quota }
+                    : user,
+                ),
+              }))
+            }
             onRemoved={(text) => {
               removed.current = true;
               finish(text);

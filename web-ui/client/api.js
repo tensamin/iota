@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export async function api(resource, { method = "GET", body, signal } = {}) {
   const response = await fetch(`/api/${resource}`, {
@@ -33,9 +33,11 @@ export function useResource(resource, interval = 0) {
   const [value, setValue] = useState(null);
   const [error, setError] = useState(null);
   const [revision, setRevision] = useState(0);
+  const active = useRef(null);
 
   useEffect(() => {
     const controller = new AbortController();
+    active.current = controller;
     let timeout;
 
     async function load() {
@@ -60,7 +62,13 @@ export function useResource(resource, interval = 0) {
     };
   }, [resource, interval, revision]);
 
-  return { value, error, reload: () => setRevision((current) => current + 1) };
+  function reload(update) {
+    active.current?.abort();
+    if (typeof update === "function") setValue(update);
+    setRevision((current) => current + 1);
+  }
+
+  return { value, error, reload };
 }
 
 export function displayName(value) {

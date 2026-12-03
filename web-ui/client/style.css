@@ -679,9 +679,15 @@ a {
   grid-template-areas:
     "lead lead"
     "facts facts"
-    "trace load";
+    "trace load"
+    "delivery disk"
+    "upkeep upkeep";
   align-items: start;
   gap: 1.25rem 2.5rem;
+
+  & > :is(.notice, .quiet) {
+    grid-column: 1 / -1;
+  }
 }
 
 .overview-lead {
@@ -701,7 +707,10 @@ a {
 }
 
 .trace-panel,
-.load-panel {
+.load-panel,
+.delivery-panel,
+.disk-panel,
+.upkeep-panel {
   & > h2 {
     margin-block-end: 0.75rem;
     color: var(--muted-foreground);
@@ -722,6 +731,25 @@ a {
 
 .facts-panel {
   grid-area: facts;
+}
+
+.delivery-panel {
+  grid-area: delivery;
+
+  & > h3 {
+    margin-block: 1rem 0.25rem;
+    color: var(--muted-foreground);
+    font-size: 0.88rem;
+    font-weight: 500;
+  }
+}
+
+.disk-panel {
+  grid-area: disk;
+}
+
+.upkeep-panel {
+  grid-area: upkeep;
 }
 
 .trace li {
@@ -1254,7 +1282,10 @@ dialog {
       "lead"
       "facts"
       "trace"
-      "load";
+      "load"
+      "delivery"
+      "disk"
+      "upkeep";
   }
 }
 

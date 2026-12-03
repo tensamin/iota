@@ -12,7 +12,6 @@ use actix_web::{
 use std::{
     io::{self, Write},
     net::{IpAddr, SocketAddr, SocketAddrV4, TcpListener},
-    path::PathBuf,
     sync::{Arc, OnceLock, atomic::AtomicU64},
 };
 use tokio::sync::{Mutex, watch};
@@ -27,7 +26,7 @@ pub struct Admin {
     remote_bound: bool,
     runtime: Arc<DaemonRuntime>,
     router: OnceLock<CommandRouter>,
-    state_dir: PathBuf,
+    paths: iota_paths::IotaPaths,
     readiness_key: String,
     auth: Mutex<auth::Auth>,
     consent_required: watch::Sender<bool>,
@@ -67,7 +66,7 @@ impl Admin {
             remote_bound: remote_listener.is_some(),
             runtime,
             router: OnceLock::new(),
-            state_dir: paths.state_dir.clone(),
+            paths: paths.clone(),
             readiness_key: uuid::Uuid::new_v4().simple().to_string(),
             auth: Mutex::new(auth),
             consent_required: watch::Sender::new(

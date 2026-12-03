@@ -29,6 +29,7 @@ tokio = { version = "1.50.0", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 url = "2"
 uuid = { version = "*", features = ["v4"] }
+web-server = { path = "../web-server" }
 
 [dev-dependencies]
 tempfile = "3"

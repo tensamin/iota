@@ -164,6 +164,38 @@ pub async fn get_remote_user_assignment(
     connection: &dyn OmikronClient,
     user_id: i64,
 ) -> Result<Option<i64>, LifecycleUserError> {
+    let response = get_user_data_for_assignment(connection, user_id).await?;
+    Ok(response
+        .get_data(DataType::IotaId)
+        .as_signed_number()
+        .and_then(|value| i64::try_from(value).ok())
+        .filter(|value| *value > 0))
+}
+
+pub async fn get_verified_remote_user_assignment(
+    connection: &dyn OmikronClient,
+    user_id: i64,
+) -> Result<Option<i64>, LifecycleUserError> {
+    let response = get_user_data_for_assignment(connection, user_id).await?;
+    if response.get_data(DataType::UserId).as_number() != Some(user_id.into()) {
+        return Err(LifecycleUserError::RemoteRejected);
+    }
+
+    let Some(assignment) = response.get_data(DataType::IotaId) else {
+        return Ok(None);
+    };
+    assignment
+        .as_number()
+        .and_then(|value| i64::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .map(Some)
+        .ok_or(LifecycleUserError::RemoteRejected)
+}
+
+async fn get_user_data_for_assignment(
+    connection: &dyn OmikronClient,
+    user_id: i64,
+) -> Result<CommunicationValue, LifecycleUserError> {
     let request = CommunicationValue::new(CommunicationType::GetUserData)
         .add_typed_default(DataType::UserId, DataValue::SignedNumber(user_id.into()));
     let response = connection
@@ -172,11 +204,7 @@ pub async fn get_remote_user_assignment(
     if !response.is_type(CommunicationType::GetUserData) {
         return Err(LifecycleUserError::RemoteRejected);
     }
-    Ok(response
-        .get_data(DataType::IotaId)
-        .as_signed_number()
-        .and_then(|value| i64::try_from(value).ok())
-        .filter(|value| *value > 0))
+    Ok(response)
 }
 
 async fn credential_proof(

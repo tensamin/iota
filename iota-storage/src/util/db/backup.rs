@@ -1,15 +1,74 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartupStorageStep {
+    #[default]
+    Pending,
+    NotApplicable,
+    Failed,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StartupStorageStatus {
+    pub integrity: StartupStorageStep,
+    pub snapshot: StartupStorageStep,
+    pub integrity_checked_at: Option<i64>,
+    pub snapshot_created_at: Option<i64>,
+}
+
+pub fn verify_and_backup_database() -> Result<(), StorageError> {
+    verify_and_backup_database_with_status(&mut StartupStorageStatus::default())
+}
+
+pub fn verify_and_backup_database_with_status(
+    status: &mut StartupStorageStatus,
+) -> Result<(), StorageError> {
+    *status = StartupStorageStatus::default();
+    let storage_dir = iota_util::file_util::storage_directory();
+    let backup_dir = storage_dir.join("backups");
+    let backup = backup_dir.join(format!("{DB_NAME}.sqlite3"));
+    let result = verify_and_backup(&storage_dir, &backup_dir, &backup, status);
+    if result.is_err() {
+        status.snapshot_created_at = published_snapshot_time(&backup);
+        if status.integrity == StartupStorageStep::Complete {
+            status.snapshot = StartupStorageStep::Failed;
+        } else {
+            status.integrity = StartupStorageStep::Failed;
+            status.snapshot = StartupStorageStep::NotApplicable;
+        }
+    }
+    result
+}
+
+fn published_snapshot_time(backup: &std::path::Path) -> Option<i64> {
+    let metadata = std::fs::symlink_metadata(backup).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return None;
+    }
+
+    let timestamp = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    i64::try_from(timestamp.as_millis()).ok()
+}
+
 /* Retain a failed database in place so repeated starts cannot mistake a
  * recovery-required store for a first installation. */
-pub fn verify_and_backup_database() -> Result<(), StorageError> {
+fn verify_and_backup(
+    storage_dir: &std::path::Path,
+    backup_dir: &std::path::Path,
+    backup: &std::path::Path,
+    status: &mut StartupStorageStatus,
+) -> Result<(), StorageError> {
     let _assets = crate::util::user_assets::lock_io()?;
-    let storage_dir = iota_util::file_util::storage_directory();
-    std::fs::create_dir_all(&storage_dir)?;
+    std::fs::create_dir_all(storage_dir)?;
     let path = storage_dir.join(format!("{DB_NAME}.sqlite3"));
-    if !path.exists() {
+    if !path.try_exists()? {
         let recovery = storage_dir.join("recovery");
-        if recovery.exists() {
+        if recovery.try_exists()? {
             for entry in std::fs::read_dir(&recovery)? {
                 if entry?
                     .file_name()
@@ -23,6 +82,8 @@ pub fn verify_and_backup_database() -> Result<(), StorageError> {
                 }
             }
         }
+        status.integrity = StartupStorageStep::NotApplicable;
+        status.snapshot = StartupStorageStep::NotApplicable;
         return Ok(());
     }
 
@@ -37,9 +98,9 @@ pub fn verify_and_backup_database() -> Result<(), StorageError> {
             path.display()
         )));
     }
-    let backup_dir = storage_dir.join("backups");
-    std::fs::create_dir_all(&backup_dir)?;
-    let backup = backup_dir.join(format!("{DB_NAME}.sqlite3"));
+    status.integrity = StartupStorageStep::Complete;
+    status.integrity_checked_at = Some(crate::util::sync::now_millis());
+    std::fs::create_dir_all(backup_dir)?;
     let temporary = backup_dir.join(format!(".{DB_NAME}.sqlite3.tmp"));
     let mut destination = Connection::open(&temporary)?;
     rusqlite::backup::Backup::new(&connection, &mut destination)?.run_to_completion(
@@ -55,6 +116,8 @@ pub fn verify_and_backup_database() -> Result<(), StorageError> {
     )?;
     std::fs::File::open(&temporary)?.sync_all()?;
     std::fs::rename(temporary, backup)?;
+    status.snapshot = StartupStorageStep::Complete;
+    status.snapshot_created_at = Some(crate::util::sync::now_millis());
     Ok(())
 }
 

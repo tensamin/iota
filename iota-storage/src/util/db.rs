@@ -1,6 +1,9 @@
 mod backup;
 use backup::db_file_path;
-pub use backup::verify_and_backup_database;
+pub use backup::{
+    StartupStorageStatus, StartupStorageStep, verify_and_backup_database,
+    verify_and_backup_database_with_status,
+};
 pub use backup::{backup_encrypted_storage, restore_encrypted_storage};
 pub use backup::{backup_password_recovery, restore_password_recovery, validate_password_recovery};
 use once_cell::sync::OnceCell;
@@ -102,6 +105,20 @@ pub fn initialize_database() -> Result<(), StorageError> {
     let database_path = storage_dir.join(format!("{DB_NAME}.sqlite3"));
     POOL.get_or_try_init(|| create_pool(database_path))?;
     Ok(())
+}
+
+pub fn database_file_bytes() -> Result<u64, StorageError> {
+    let directory = iota_util::file_util::storage_directory();
+    let filename = format!("{DB_NAME}.sqlite3");
+    let mut bytes = std::fs::metadata(directory.join(&filename))?.len();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        match std::fs::metadata(directory.join(format!("{filename}{suffix}"))) {
+            Ok(metadata) => bytes = bytes.saturating_add(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(bytes)
 }
 
 pub fn pool() -> Result<Arc<r2d2::Pool<SqliteManager>>, StorageError> {

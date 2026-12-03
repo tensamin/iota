@@ -1,10 +1,13 @@
 use crate::{Admin, require_session};
 use actix_web::{Handler, HttpRequest, HttpResponse, http::StatusCode, middleware::from_fn, web};
 use hmac::{Hmac, Mac};
-use iota_daemon_lib::{CommandRouter, StartupPhase};
+use iota_daemon_lib::{CommandRouter, StartupPhase, deployment};
 use iota_ipc::{
     HealthStatus, InvitationAuthority, IpcErrorCode, LocalRequest, ResponsePayload, ResponseResult,
     SecretString, readiness,
+};
+use iota_storage::util::{
+    config_util::CONFIG, db, db::StartupStorageStep, relay_queue, user_assets,
 };
 use iota_terms::{LegalDocument, consent};
 use serde::Deserialize;
@@ -25,6 +28,7 @@ pub fn configure(config: &mut web::ServiceConfig) {
                     ApiError(StatusCode::BAD_REQUEST, "Invalid resource ID.".into()).into()
                 }))
                 .route("/status", web::get().to(status))
+                .route("/operations", web::get().to(operations))
                 .route("/terms", web::get().to(terms))
                 .route("/terms", web::post().to(accept_terms))
                 .route("/logs", web::get().to(logs))
@@ -34,6 +38,9 @@ pub fn configure(config: &mut web::ServiceConfig) {
                 .route("/users/attach", web::post().to(attach_user))
                 .service(
                     web::scope("/users/{user_id}")
+                        .route("/assignment", web::get().to(user_assignment))
+                        .route("/asset-quota", web::put().to(set_asset_quota))
+                        .route("/asset-quota", web::delete().to(reset_asset_quota))
                         .route(
                             "/credential",
                             web::get().to(user_command(|user_id| {
@@ -195,6 +202,70 @@ async fn status(admin: web::Data<Admin>) -> HttpResponse {
     })
 }
 
+async fn operations(admin: web::Data<Admin>) -> ApiResponse {
+    let paths = admin.paths.clone();
+    let (delivery, storage, updates) = web::block(move || {
+        let delivery = relay_queue::diagnostics().ok().map(|queue| {
+            let state = |state: relay_queue::RelayQueueStateDiagnostics| {
+                json!({ "count": state.count, "oldest_at_ms": state.oldest_created_at_ms })
+            };
+            json!({
+                "ready": state(queue.ready),
+                "waiting_client": state(queue.waiting_client),
+                "quarantined": state(queue.quarantined),
+                "retry_reasons": queue.retry_reasons.into_iter()
+                    .map(|reason| json!({ "reason": reason.code, "count": reason.count }))
+                    .collect::<Vec<_>>(),
+            })
+        });
+        let storage = user_assets::storage_diagnostics().ok().map(|storage| {
+            json!({
+                "available_bytes": storage.filesystem_available_bytes,
+                "reserved_bytes": storage.filesystem_reserve_bytes,
+                "database_bytes": db::database_file_bytes().ok(),
+                "asset_bytes": storage.asset_bytes,
+            })
+        });
+        (delivery, storage, deployment::installation_status(&paths))
+    })
+    .await
+    .map_err(|_| IpcErrorCode::InternalFailure)?;
+    let startup = admin.runtime.startup_storage_status();
+    let storage_step = |step| match step {
+        StartupStorageStep::Pending => "pending",
+        StartupStorageStep::NotApplicable => "not_applicable",
+        StartupStorageStep::Failed => "failed",
+        StartupStorageStep::Complete => "complete",
+    };
+
+    Ok(HttpResponse::Ok().json(json!({
+        "delivery": delivery,
+        "storage": storage,
+        "tls": admin.runtime.public_tls_status().await.map(|status| json!({
+            "expires_at_ms": status.loaded_expires_at.map(|timestamp| timestamp * 1000),
+            "restart_required": status.restart_required,
+        })),
+        "maintenance": {
+            "integrity_checked_at_ms": startup.integrity_checked_at,
+            "integrity_state": storage_step(startup.integrity),
+            "snapshot_at_ms": startup.snapshot_created_at,
+            "snapshot_state": storage_step(startup.snapshot),
+            "updates": {
+                "management": match updates.management {
+                    deployment::InstallationManagement::Installer => "installer",
+                    deployment::InstallationManagement::Nix => "nixos",
+                    deployment::InstallationManagement::Unknown => "external",
+                },
+                "channel": updates.channel,
+                "active_version": updates.active_release,
+                "last_failed_sequence": updates.last_failed_activation_sequence,
+                "pending_version": updates.pending_version,
+                "activation_history_available": updates.activation_history_available,
+            },
+        },
+    })))
+}
+
 async fn documents() -> Result<[LegalDocument; 3], ApiError> {
     tokio::time::timeout(Duration::from_secs(15), iota_terms::get_current_docs())
         .await
@@ -212,7 +283,7 @@ async fn documents() -> Result<[LegalDocument; 3], ApiError> {
 async fn terms(admin: web::Data<Admin>) -> ApiResponse {
     let documents = documents().await?;
     let [eula, tos, privacy] = documents.each_ref().map(LegalDocument::metadata);
-    let accepted = consent::load(&admin.state_dir).accepts(&eula, &tos, &privacy);
+    let accepted = consent::load(&admin.paths.state_dir).accepts(&eula, &tos, &privacy);
     let documents = documents.map(|document| {
         let kind = document.kind();
         json!({
@@ -244,7 +315,7 @@ async fn accept_terms(admin: web::Data<Admin>, body: web::Json<AcceptTerms>) -> 
     for document in &documents {
         record.accept(&document.metadata());
     }
-    consent::save(&admin.state_dir, &record).map_err(|error| {
+    consent::save(&admin.paths.state_dir, &record).map_err(|error| {
         eprintln!("Cannot save Iota terms acceptance: {error}");
         ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -266,6 +337,61 @@ async fn logs(admin: web::Data<Admin>) -> ApiResponse {
 
 async fn users(admin: web::Data<Admin>) -> ApiResponse {
     dispatch(&admin, LocalRequest::ListUsers).await
+}
+
+async fn user_assignment(admin: web::Data<Admin>, user_id: web::Path<i64>) -> ApiResponse {
+    let router = admin.router.get().ok_or(IpcErrorCode::NotReady)?;
+    let assignment = router.user_assignment(user_id.into_inner()).await?;
+    Ok(HttpResponse::Ok().json(assignment))
+}
+
+#[derive(Deserialize)]
+struct AssetQuota {
+    limit_bytes: String,
+}
+
+async fn set_asset_quota(
+    admin: web::Data<Admin>,
+    user_id: web::Path<i64>,
+    body: web::Json<AssetQuota>,
+) -> ApiResponse {
+    let limit = body
+        .limit_bytes
+        .parse::<i64>()
+        .ok()
+        .filter(|limit| *limit > 0);
+    let limit = limit.ok_or_else(|| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "Enter a whole number of bytes between 1 and 9,223,372,036,854,775,807.".into(),
+        )
+    })?;
+    change_asset_quota(&admin, user_id.into_inner(), Some(limit)).await
+}
+
+async fn reset_asset_quota(admin: web::Data<Admin>, user_id: web::Path<i64>) -> ApiResponse {
+    change_asset_quota(&admin, user_id.into_inner(), None).await
+}
+
+async fn change_asset_quota(admin: &Admin, user_id: i64, limit: Option<i64>) -> ApiResponse {
+    if admin.router.get().is_none() {
+        return Err(IpcErrorCode::NotReady.into());
+    }
+    let changed = web::block(move || user_assets::set_account_quota(user_id, limit))
+        .await
+        .map_err(|_| IpcErrorCode::InternalFailure)?
+        .map_err(|_| IpcErrorCode::StorageFailure)?;
+    if !changed {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "Only accounts hosted by this Iota can have a quota set here.".into(),
+        ));
+    }
+    let default_quota = CONFIG.load().storage_limits.max_user_asset_bytes;
+    Ok(HttpResponse::Ok().json(json!({
+        "asset_limit_bytes": limit.unwrap_or(default_quota).to_string(),
+        "asset_quota_override": limit.is_some(),
+    })))
 }
 
 async fn create_user(admin: web::Data<Admin>, body: web::Json<CreateUser>) -> ApiResponse {
@@ -401,9 +527,27 @@ async fn dispatch(admin: &Admin, request: LocalRequest) -> ApiResponse {
     };
     let response = match payload {
         ResponsePayload::LogEntries(logs) => HttpResponse::Ok().json(logs),
-        ResponsePayload::Users(users) => HttpResponse::Ok().json(json!({
-            "users": users.into_iter().map(|user| string_ids(json!(user), &["user_id"])).collect::<Vec<_>>(),
-        })),
+        ResponsePayload::Users(users) => {
+            let default_quota = CONFIG.load().storage_limits.max_user_asset_bytes;
+            let usage = web::block(|| db::with_db(user_assets::account_usage))
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let users = users.into_iter().map(|user| {
+                let usage = usage.as_ref().and_then(|usage| usage.get(&user.user_id));
+                let mut user = string_ids(json!(user), &["user_id"]);
+                user["asset_bytes"] = json!(usage.map(|usage| usage.used_bytes));
+                user["asset_limit_bytes"] = json!(usage.map(|usage| {
+                    usage.quota_override.unwrap_or(default_quota).to_string()
+                }));
+                user["asset_quota_override"] = json!(usage.map(|usage| usage.quota_override.is_some()));
+                user
+            }).collect::<Vec<_>>();
+            HttpResponse::Ok().json(json!({
+                "users": users,
+                "default_asset_limit_bytes": default_quota.to_string(),
+            }))
+        }
         ResponsePayload::UserCreated { user_id, username } => {
             HttpResponse::Created().json(json!({ "user_id": user_id.to_string(), "username": username }))
         }
