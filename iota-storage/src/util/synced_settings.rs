@@ -208,7 +208,7 @@ pub fn get(
     db::with_db(|conn| get_from_connection(conn, user_id, scope, &scope_key, name))
 }
 
-fn get_from_connection(
+pub(super) fn get_from_connection(
     conn: &Connection,
     user_id: i64,
     scope: SettingScope,

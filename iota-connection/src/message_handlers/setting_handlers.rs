@@ -517,6 +517,11 @@ pub fn handle_synced_setting_set(cv: &CommunicationValue) -> SettingMutation {
     let Some(payload) = cv.get_data(DataType::Payload).as_str() else {
         return setting_mutation_error(cv, CommunicationType::ErrorInvalidData);
     };
+    if locator.scope == SettingScope::Contact
+        && !receipt_policy::valid_contact_setting_payload(&locator.name, payload)
+    {
+        return setting_mutation_error(cv, CommunicationType::ErrorInvalidData);
+    }
     match synced_settings::set(
         user_id,
         locator.scope,

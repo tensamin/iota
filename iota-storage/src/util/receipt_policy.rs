@@ -1,7 +1,25 @@
 /* Receipt disclosure is typed policy because Iota enforces it when relaying states. */
 use crate::storage_error::StorageError;
+use crate::util::chat_files::MessageState;
+use crate::util::synced_settings::{self, SettingScope};
 use crate::util::{db, sync};
+use iota_identity::PrincipalHandle;
 use rusqlite::OptionalExtension;
+
+const CONTACT_READ: &str = "privacy.receipts.read";
+const CONTACT_RECEIVED: &str = "privacy.receipts.received";
+
+fn parse_override(payload: &str) -> Option<bool> {
+    match payload {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn valid_contact_setting_payload(name: &str, payload: &str) -> bool {
+    !matches!(name, CONTACT_READ | CONTACT_RECEIVED) || parse_override(payload).is_some()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReceiptPolicy {
@@ -39,6 +57,36 @@ pub fn get_on(conn: &rusqlite::Connection, user_id: i64) -> Result<ReceiptPolicy
         ..default_policy()
     }))
 }
+
+pub fn allows_on(
+    conn: &rusqlite::Connection,
+    user_id: i64,
+    contact: PrincipalHandle,
+    state: &MessageState,
+) -> Result<bool, StorageError> {
+    let name = match state {
+        MessageState::Read => CONTACT_READ,
+        MessageState::Received => CONTACT_RECEIVED,
+        _ => return Ok(false),
+    };
+    if let Some(setting) = synced_settings::get_from_connection(
+        conn,
+        user_id,
+        SettingScope::Contact,
+        &contact.0.to_string(),
+        name,
+    )? {
+        return parse_override(&setting.payload).ok_or(StorageError::MessageUnauthorized);
+    }
+
+    let defaults = get_on(conn, user_id)?;
+    Ok(if *state == MessageState::Read {
+        defaults.send_read_receipts
+    } else {
+        defaults.send_received_receipts
+    })
+}
+
 pub fn set(
     user_id: i64,
     send_read_receipts: bool,

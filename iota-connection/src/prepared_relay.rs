@@ -961,10 +961,7 @@ impl PreparedRelayOperation {
         event_at: i64,
     ) -> Result<(), StorageError> {
         if effect.sent_by_self {
-            let policy = receipt_policy::get_on(tx, effect.owner.0)?;
-            if (state == MessageState::Read && !policy.send_read_receipts)
-                || (state == MessageState::Received && !policy.send_received_receipts)
-            {
+            if !receipt_policy::allows_on(tx, effect.owner.0, self.recipient, &state)? {
                 return Err(StorageError::MessageUnauthorized);
             }
             chat_files::change_message_state_by_relay_id_in_tx(
